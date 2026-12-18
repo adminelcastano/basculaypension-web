@@ -48,8 +48,8 @@ function leerCookie(cab, nombre) {
   return "";
 }
 async function sesionActual(request, env) {
-  const v = leerCookie(request.headers.get("Cookie"), "turno_ses");
-  const [datos, firma] = v.split(".");
+  const token = leerCookie(request.headers.get("Cookie"), "turno_ses");
+  const [datos, firma] = token.split(".");
   if (!datos || !firma || !igual(firma, await firmar(env, datos))) return null;
   let s; try { s = JSON.parse(deB64u(datos)); } catch { return null; }
   const ahora=Date.now(), v=ventanaTurno(s.d,s.t);
