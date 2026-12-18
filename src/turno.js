@@ -344,8 +344,10 @@ export async function turnoRuta(request, env, url, h) {
         .bind(clave, diaNuevo, turno, ahora.toISOString()).run();
       if(!apertura.meta.changes) return json({ok:false,error:"Otro encargado abrió un turno. Actualiza y revisa el corte pendiente."},409);
     }
+    const anteriorSesion=await sesionActual(request,env);
     const ses = await crearSesion(env, p, turno, diaNuevo);
     if(!ses) return json({ok:false,error:"Terminó el horario de acceso. Pide apoyo a administración."},409);
+    if(anteriorSesion) await cierreSesionSQL(env,anteriorSesion.sid,"nuevo_acceso").run();
     return json({ ok: true }, 200, { "Set-Cookie": cookie(ses, Math.max(1,Math.ceil((ventanaTurno(diaNuevo,turno).vence-Date.now())/1000))) });
   }
 
@@ -368,6 +370,12 @@ export async function turnoRuta(request, env, url, h) {
   }
   if (!s) return json({ ok: false, error: "Tu sesión terminó. Vuelve a entrar con tu PIN.", sesion: false }, 401, { "Set-Cookie": cookie("", 0) });
 
+  const contexto=request.headers.get("X-Turno-Contexto");
+  if(contexto){
+    let identidad;try{identidad=JSON.parse(decodeURIComponent(contexto));}catch{}
+    if(!identidad || identidad.persona!==s.persona || identidad.dia!==s.dia || identidad.turno!==s.turno)
+      return json({ok:false,error:"Cambió la identidad de la tablet. Identifícate de nuevo.",sesion:false},409);
+  }
   if (partes[0] === "sesion" && request.method === "GET") return json({ok:true,persona:s.persona,dia:s.dia,turno:s.turno,fin_turno:s.fin_turno,vence_sesion:s.vence_sesion,servidor_ahora:Date.now()});
   if (partes[0] === "estado" && request.method === "GET") return json({ ok: true, ver: versionDe(h.html), ...(await estado(env, s)) });
   if (partes[0] === "avisos" && partes[1] === "pagina" && request.method === "GET")

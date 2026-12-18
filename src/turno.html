@@ -160,7 +160,9 @@
       if(E.fin_turno && horaSesion()>=E.fin_turno && ruta!=="corte") throw new Error("Terminó el horario. Solo puedes entregar el corte.");
       datos={...datos,contexto_turno:actor};
     }
-    const op = datos === undefined ? {} : { method: "POST", headers: { "Content-Type": "application/json", "X-Turno": "1" }, body: JSON.stringify(datos) };
+    const op = datos === undefined ? {headers:{}} : { method: "POST", headers: { "Content-Type": "application/json", "X-Turno": "1" }, body: JSON.stringify(datos) };
+    if(actor && ruta!=="entrar" && ruta!=="salir" && ruta!=="personas" && !ruta.startsWith("push"))
+      op.headers["X-Turno-Contexto"]=encodeURIComponent(JSON.stringify(actor));
     let r, j;
     try { r = await fetch("/turno/api/" + ruta, { credentials: "same-origin", ...op, signal:opciones.signal }); }
     catch {
