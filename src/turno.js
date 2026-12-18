@@ -408,7 +408,12 @@ export async function turnoRuta(request, env, url, h) {
       return new Response(previo, { headers: { "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store" } });
     }
   }
-  if(request.method==="POST" && faseTurno(s.dia,s.turno,Date.now())!=="normal" && partes[0]!=="corte")
+  const fase=faseTurno(s.dia,s.turno,Date.now());
+  if(fase==="fuera") {
+    await cierreSesionSQL(env,s.sid,"horario").run();
+    return json({ok:false,error:"Terminó tu sesión. Vuelve a entrar con tu PIN.",sesion:false},401,{"Set-Cookie":cookie("",0)});
+  }
+  if(request.method==="POST" && fase!=="normal" && partes[0]!=="corte")
     return json({ok:false,error:"Terminó tu horario. Solo puedes entregar el corte; los envíos pendientes deben revisarse."},409);
   const recordar = async r => { if (llaveUid && r.status < 300) await env.FILES.put(llaveUid, await r.clone().text(), { expirationTtl: 3 * 86400 }); return r; };
   const sinCorte = async () => !(await env.DB.prepare("SELECT 1 FROM turno_cortes WHERE dia = ? AND turno = ?").bind(s.dia, s.turno).first());
@@ -935,7 +940,7 @@ export async function turnoAdmin(request, env, url, partes) {
   }
 
   if (partes[1] === "personas" && partes[3] === "eliminar" && request.method === "POST") {
-    await env.DB.prepare("DELETE FROM turno_personas WHERE clave = ?").bind(partes[2]).run();
+    await env.DB.batch([cierrePersonaSQL(env,partes[2],"baja"),env.DB.prepare("DELETE FROM turno_personas WHERE clave = ?").bind(partes[2])]);
     await env.FILES.delete("perfil:" + String(partes[2] || "").toUpperCase());
     return json({ ok: true });
   }
@@ -979,8 +984,10 @@ export async function turnoAdmin(request, env, url, partes) {
     }
     const ahora = new Date().toISOString();
     if (previa) {
-      await env.DB.prepare("UPDATE turno_personas SET nombre = ?, activo = ?, avatar = ?, avatar_base = ?, foto_ver = ?, colaborador = ?, pin_hash = ?, pin_sal = ?, fallas = CASE WHEN ? THEN 0 ELSE fallas END, bloqueado_hasta = CASE WHEN ? THEN NULL ELSE bloqueado_hasta END WHERE clave = ?")
-        .bind(nombre, activo, avatar, avatarBase, fotoVer, colaborador, pinHash, sal, c.desbloquear || c.pin ? 1 : 0, c.desbloquear || c.pin ? 1 : 0, clave).run();
+      const actualizar=env.DB.prepare("UPDATE turno_personas SET nombre = ?, activo = ?, avatar = ?, avatar_base = ?, foto_ver = ?, colaborador = ?, pin_hash = ?, pin_sal = ?, fallas = CASE WHEN ? THEN 0 ELSE fallas END, bloqueado_hasta = CASE WHEN ? THEN NULL ELSE bloqueado_hasta END, ses_gen=COALESCE(ses_gen,0)+? WHERE clave = ?")
+        .bind(nombre, activo, avatar, avatarBase, fotoVer, colaborador, pinHash, sal, c.desbloquear || c.pin ? 1 : 0, c.desbloquear || c.pin ? 1 : 0, (!activo || sal!==previa.pin_sal)?1:0, clave);
+      if(!activo || sal!==previa.pin_sal) await env.DB.batch([actualizar,cierrePersonaSQL(env,clave,!activo?"desactivacion":"cambio_pin")]);
+      else await actualizar.run();
     } else {
       await env.DB.prepare("INSERT INTO turno_personas (clave, nombre, activo, avatar, avatar_base, colaborador, pin_hash, pin_sal, creado) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)").bind(clave, nombre, activo, avatarBase, avatarBase, colaborador, pinHash, sal, ahora).run();
     }

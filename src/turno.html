@@ -112,6 +112,7 @@
     <span class="red" id="red" role="status" hidden></span>
     <button class="salir" id="terminar" type="button" aria-label="Terminar turno y salir"><svg class="i" aria-hidden="true"><use href="#i-salir"/></svg><span>Salir</span></button>
   </header>
+  <div id="aviso-horario" class="aviso-ok aviso-warn" role="status" hidden></div>
   <main class="sec" id="sec"></main>
 </div>
 
@@ -202,7 +203,7 @@
     try{
       for(let i=0;i<localStorage.length;i++){
         const k=localStorage.key(i);
-        if(k?.startsWith("turno:cola:"+E.persona+":") && k!==colaClave()) n+=(leerLS(k,[])||[]).length;
+        if(k?.startsWith("turno:cola:"+E.persona+":") && k!==colaClave()){const v=leerLS(k,[]);if(Array.isArray(v))n+=v.length;}
         if(k?.startsWith("turno:borrador:"+E.persona+":") && k!==`turno:borrador:${E.persona}:${E.dia}:${E.turno}`) n++;
       }
     }catch{}
@@ -218,8 +219,11 @@
     if(!E || !E.vence_sesion) return false;
     const ahora=horaSesion();
     if(ahora>=E.vence_sesion){bloquearLocal("Horario terminado. Entra con tu PIN.");return true;}
-    if(ahora>=E.fin_turno && avisoHorario<2){avisoHorario=2;toast("Terminó tu turno. Solo puedes entregar el corte hasta el cierre de sesión.",true);}
-    else if(ahora>=E.fin_turno-15*60e3 && avisoHorario<1){avisoHorario=1;toast("Faltan 15 minutos o menos. Guarda tus pendientes y entrega el corte.",true);}
+    const aviso=$("#aviso-horario"), fase=ahora>=E.fin_turno?2:ahora>=E.fin_turno-15*60e3?1:0;
+    aviso.hidden=!fase;
+    aviso.textContent=fase===2?"Terminó el turno. Solo puedes entregar el corte; la sesión se cerrará en "+Math.max(1,Math.ceil((E.vence_sesion-ahora)/60000))+" min.":fase===1?"Faltan "+Math.max(1,Math.ceil((E.fin_turno-ahora)/60000))+" min. Guarda tus pendientes y entrega el corte.":"";
+    if(fase>avisoHorario){avisoHorario=fase;toast(aviso.textContent,true);}
+    if(fase===2 && seccion!=="corte" && !sucio && !$("#dlg").open && !sec().querySelector("dialog[open]") && !/INPUT|TEXTAREA|SELECT/.test(document.activeElement?.tagName||""))ir("corte");
     return false;
   }
   async function comprobarSesion(){
@@ -238,6 +242,7 @@
   async function mostrarEntrada() {
     sesionGeneracion++; // invalida cargas anteriores al cambio de PIN o salida
     colaBloqueada = false; avisoHorario=0; desfaseSesion=0;
+    $("#aviso-horario").hidden=true;
     guardarLS("turno:estado", null); // borra estado legado con datos privados
     if (castaVisor?.open) castaFotoCerrar(true);
     const hojaPrivada = sec().querySelector("dialog.casta-sheet[open]"); if (hojaPrivada) hojaPrivada.close();
@@ -441,7 +446,7 @@
     // Abierta desde una notificación (/turno?sec=avisos): va directo a esa sección
     const q = new URLSearchParams(location.search).get("sec");
     if (q) history.replaceState(null, "", location.pathname);
-    ir(["avisos", "tareas", "incidencias", "calendario"].includes(q) ? q : "inicio");
+    ir(E.fin_turno && horaSesion()>=E.fin_turno?"corte":["avisos", "tareas", "incidencias", "calendario"].includes(q) ? q : "inicio");
   }
 
   // ---------- Notificaciones push (de la tablet, no de la persona) ----------
@@ -500,6 +505,8 @@
   document.querySelector(".modulos").addEventListener("click", e => { const b = e.target.closest("button[data-sec]"); if (b) ir(b.dataset.sec); });
   let sucio = false; // hay algo escrito sin guardar en la sección
   function ir(s) {
+    if(!E)return;
+    if(E.fin_turno && horaSesion()>=E.fin_turno)s="corte";
     seccion = s; sucio = false; vistaHoy = null;
     document.querySelectorAll(".modulos button").forEach(b => { if (b.dataset.sec === s) b.setAttribute("aria-current", "page"); else b.removeAttribute("aria-current"); });
     pintar();
@@ -508,7 +515,7 @@
   // Lo primero del turno: capturar el cambio inicial (hasta entonces no se muestran las secciones)
   // Se pregunta en cada inicio de sesión con PIN (si ya se capturó en este turno, se confirma o corrige)
   let pedirInicio = false;
-  const faltaInicio = () => E && !E.corte && (!E.inicio || pedirInicio);
+  const faltaInicio = () => E && !E.corte && (!E.inicio || pedirInicio) && (!E.fin_turno || horaSesion()<E.fin_turno);
   function pintar() {
     $("#app").classList.toggle("sin-inicio", faltaInicio());
     sec().classList.remove("uno", "en-idx");

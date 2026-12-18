@@ -46,10 +46,36 @@ test("La revocación y el vencimiento no cambian cortes ni turno abierto",async(
 test("Servidor y tablet comparten las barreras; no se permite un corte ficticio",()=>{
  const js=readFileSync(new URL("../src/turno.js",import.meta.url),"utf8");
  const html=readFileSync(new URL("../src/turno.html",import.meta.url),"utf8");
- assert.match(js,/faseTurno\(s.dia,s.turno,Date.now\(\)\)!=="normal" && partes\[0\]!=="corte"/);
+ assert.match(js,/fase!=="normal" && partes\[0\]!=="corte"/);
  assert.match(js,/sesion_cerrada:true/);
  assert.match(html,/turno:requiere-pin/);
  assert.match(html,/visibilitychange/);
  assert.match(html,/resultado.sesion_cerrada/);
  assert.match(html,/contexto_turno:actor/);
+});
+
+test("Una cookie firmada vence por horario y la revocación invalida el acceso",async t=>{
+ const db=new DatabaseSync(":memory:");
+ const kv=new Map();
+ const env={FILES:{async get(k){return kv.get(k)},async put(k,v){kv.set(k,v)}},DB:{prepare(sql){const q=db.prepare(sql);let args=[];return {bind(...v){args=v;return this;},async run(){return q.run(...args)},async first(){return q.get(...args)||null}}}}};
+ try{
+  const v=ventanaTurno("2026-12-17","NOCHE");
+  let reloj=v.fin-60000;t.mock.method(Date,"now",()=>reloj);
+  await vencerSesiones(env,reloj);
+  db.exec("CREATE TABLE turno_personas(clave TEXT,nombre TEXT,pin_sal TEXT,activo INTEGER,avatar TEXT,avatar_base TEXT,foto_ver TEXT,prefs TEXT,ses_gen INTEGER); INSERT INTO turno_personas VALUES('A','A','123456789abcdef',1,NULL,NULL,NULL,NULL,0);");
+  const persona=db.prepare("SELECT * FROM turno_personas").get();
+  const sesiones=crearSesionesTurno({crypto:globalThis.crypto,enc:new TextEncoder(),hex:b=>Buffer.from(b).toString("hex"),b64u:s=>Buffer.from(s).toString("base64url"),deB64u:s=>Buffer.from(s,"base64url").toString(),SESION_HORAS:14,igual:(a,b)=>a===b,TURNOS:["NOCHE","MAÑANA","TARDE"],avatarValido:v=>v,AVATARES:{},urlAvatar:()=>null,leerPrefs:()=>({})});
+  const token=await sesiones.crearSesion(env,persona,"NOCHE","2026-12-17");
+  const req=new Request("https://example.test/turno/api/estado",{headers:{Cookie:"turno_ses="+token}});
+  const acceso=await sesiones.sesionActual(req,env);
+  assert.equal(acceso.vence_sesion,v.vence);
+  assert.ok(acceso.sid);assert.ok(!JSON.stringify(acceso).includes(acceso.sid));
+  reloj=v.fin+60000;assert.ok(await sesiones.sesionActual(req,env));
+  await cierrePersonaSQL(env,"A","administracion",reloj).run();
+  assert.equal(await sesiones.sesionActual(req,env),null);
+  const segundo=await sesiones.crearSesion(env,persona,"NOCHE","2026-12-17");
+  const req2=new Request("https://example.test/turno/api/estado",{headers:{Cookie:"turno_ses="+segundo}});
+  reloj=v.vence;assert.equal(await sesiones.sesionActual(req2,env),null);
+  assert.equal(await sesiones.crearSesion(env,persona,"NOCHE","2026-12-17"),null);
+ }finally{db.close()}
 });
