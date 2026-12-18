@@ -39,3 +39,21 @@ export function cierreAnticipado(turno, ahora = new Date()) {
   if (turno === "NOCHE" && h < 12) h += 24;
   return h >= rango[0] - 0.5 && h < rango[1] - 1;
 }
+
+// Autorización administrativa puntual: no sustituye el corte anterior ni sus datos.
+// La pareja de turnos debe coincidir exactamente; ninguna autorización es global.
+export async function asegurarExcepcionesCorte(env) {
+  await env.DB.prepare(`CREATE TABLE IF NOT EXISTS turno_corte_excepciones (
+    dia TEXT NOT NULL, turno TEXT NOT NULL, anterior_dia TEXT NOT NULL, anterior_turno TEXT NOT NULL,
+    motivo TEXT NOT NULL, autorizado TEXT NOT NULL,
+    PRIMARY KEY(dia,turno,anterior_dia,anterior_turno)
+  )`).run();
+}
+export async function excepcionCortePrevio(env,dia,turno,pendiente) {
+  if(!pendiente) return null;
+  const anterior=turnoAnterior(dia,turno);
+  if(!anterior || anterior.dia!==pendiente.dia || anterior.turno!==pendiente.turno) return null;
+  const r=await env.DB.prepare("SELECT motivo,autorizado FROM turno_corte_excepciones WHERE dia=? AND turno=? AND anterior_dia=? AND anterior_turno=?")
+    .bind(dia,turno,pendiente.dia,pendiente.turno).first();
+  return r ? {...pendiente,motivo:r.motivo,autorizado:r.autorizado} : null;
+}

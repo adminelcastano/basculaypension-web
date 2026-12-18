@@ -2,7 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { DatabaseSync } from "node:sqlite";
 import { readFileSync } from "node:fs";
-import { turnoPrevioSinCorte, cierreAnticipado } from "../src/turno-cierre-prevencion.js";
+import { turnoPrevioSinCorte, cierreAnticipado, asegurarExcepcionesCorte, excepcionCortePrevio } from "../src/turno-cierre-prevencion.js";
 
 const hoy = "2026-11-05";
 function ensayo() {
@@ -22,7 +22,8 @@ function ensayo() {
         let params = [];
         return {
           bind(...p) { params=p; return this; },
-          async first(){ return db.prepare(sql).get(...params) || null; }
+          async first(){ return db.prepare(sql).get(...params) || null; },
+          async run(){return db.prepare(sql).run(...params);}
         };
       }
     }}
@@ -108,4 +109,22 @@ test("Ningún cambio presupone valores contables de las personas reales",()=>{
   assert.match(helper,/\["caja_mov", ""\]/);
   assert.match(helper,/return `EXISTS \(SELECT 1 FROM/);
   assert.match(helper,/EXISTS \(SELECT 1 FROM turno_cortes/);
+});
+
+test("Autorización puntual no crea corte, no altera movimientos ni habilita otro turno",async()=>{
+ const {db,env}=ensayo();
+ try {
+  await asegurarExcepcionesCorte(env);
+  db.prepare("INSERT INTO caja_mov VALUES(?,?,?)").run(hoy,"NOCHE",123);
+  const dia="2026-11-06", anterior=await turnoPrevioSinCorte(env,dia,"MAÑANA");
+  assert.deepEqual(anterior,pen(hoy,"NOCHE"));
+  assert.equal(await excepcionCortePrevio(env,dia,"MAÑANA",anterior),null);
+  db.prepare("INSERT INTO turno_corte_excepciones VALUES(?,?,?,?,?,?)").run(dia,"MAÑANA",hoy,"NOCHE","Ensayo","2026-11-06T19:00:00Z");
+  assert.equal((await excepcionCortePrevio(env,dia,"MAÑANA",anterior)).turno,"NOCHE");
+  assert.equal(await excepcionCortePrevio(env,dia,"TARDE",anterior),null);
+  assert.equal(await excepcionCortePrevio(env,"2026-11-07","MAÑANA",anterior),null);
+  assert.deepEqual(await turnoPrevioSinCorte(env,dia,"MAÑANA"),anterior);
+  assert.equal(db.prepare("SELECT COUNT(*) n FROM turno_cortes").get().n,0);
+  assert.equal(db.prepare("SELECT importe FROM caja_mov").get().importe,123);
+ }finally{db.close();}
 });
