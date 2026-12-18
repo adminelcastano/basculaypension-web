@@ -476,11 +476,11 @@ window.interpretarAgenda = function (texto, hoy) {
         <form class="aj" data-pin="${k(p)}" autocomplete="off"><input class="pin" name="pin" inputmode="numeric" pattern="[0-9]*" maxlength="4" placeholder="PIN" aria-label="Nuevo PIN de ${k(p)}" autocomplete="new-password"><button class="btn btn-primary btn-aj" type="submit">Guardar PIN</button></form>
         ${selExp(p)}${selAv(p)}<span class="err" data-err="${k(p)}"></span>
       </div>
-      <span class="ac">${p.bloqueado ? `<button class="btn btn-line" type="button" data-desbloquear="${k(p)}" style="min-height:34px;padding:0 12px">Desbloquear</button>` : ""}<button class="btn btn-line" type="button" data-activo="${k(p)}" data-v="${p.activo ? 0 : 1}" style="min-height:34px;padding:0 12px">${p.activo ? "Desactivar" : "Activar"}</button></span></div>`;
+      <span class="ac">${p.bloqueado ? `<button class="btn btn-line" type="button" data-desbloquear="${k(p)}" style="min-height:34px;padding:0 12px">Desbloquear</button>` : ""}<button class="btn btn-line" type="button" data-activo="${k(p)}" data-v="${p.activo ? 0 : 1}" style="min-height:34px;padding:0 12px">Activar</button><button class="btn btn-line" type="button" data-cerrar-sesion="${k(p)}">Cerrar sesión</button></span></div>`;
     const secActivo = `<section class="card ${act ? "t-activo" : ""}"><h3>Turno activo</h3>
         ${act ? `<div class="t-act">${avP(act.persona, 1)}<div><b>${esc(act.nombre)}</b> <span class="note">(${esc(act.persona)})</span><div class="note">Turno de la ${esc((TURNO_TXT[act.turno] || act.turno).toLowerCase())} del ${esc(diaTxt(act.dia))} · desde ${esc(cuando(act.desde))} · cambio inicial ${act.cambio_inicial != null ? DIN(act.cambio_inicial) : "sin capturar"} · <b style="color:var(--warn)">sin corte</b></div></div></div>
           <p class="note" style="margin:10px 0">Mientras este turno no tenga corte, nadie más puede entrar a la tablet. Si la persona ya no va a regresar, cierra su turno: se cierra su sesión y la tablet queda libre; el corte quedará pendiente en Cortes.</p>
-          <button class="btn btn-bad" type="button" id="t-cerrar">Cerrar turno de ${esc(act.persona)}</button>`
+          <button class="btn btn-bad" type="button" id="t-cerrar">Liberar turno de ${esc(act.persona)} sin corte</button><button class="btn btn-line" type="button" data-cerrar-sesion="${esc(act.persona)}">Cerrar solo sesión</button>`
         : `<p class="note" style="margin:6px 0 0">No hay turnos abiertos sin corte.</p>`}</section>`;
     const secEnc = `<section class="card"><h3>Encargados de turno</h3>
         <p class="note" style="margin:4px 0 8px">Cada dato se guarda por separado: el nombre y el PIN con su botón; el expediente y el avatar base se guardan en cuanto los eliges. Al cambiar un PIN, el anterior deja de servir. Cada encargado puede cambiar su imagen (su avatar base, una foto suya o sus iniciales), color y tamaño de letra desde la tablet, tocando su nombre arriba.</p>
@@ -489,7 +489,16 @@ window.interpretarAgenda = function (texto, hoy) {
           <form class="aform" id="enc-nuevo" style="margin-top:10px"><label>Clave<input name="clave" maxlength="12" placeholder="Ej. MAR" autocomplete="off"></label><label>Nombre<input name="nombre" maxlength="60" autocomplete="off"></label><label>PIN<input name="pin" inputmode="numeric" maxlength="4" autocomplete="new-password"></label><button class="btn btn-primary" type="submit">Agregar</button><span class="err"></span></form></details>
       </section>`;
     const secComo = `<section class="card"><h3>Cómo se abre</h3><p class="note" style="margin:6px 0 0">En la tablet: <b>basculaypension.com/turno</b>, con la cuenta de entrada. Desde el navegador se puede "Agregar a la pantalla de inicio" para usarla como app.</p></section>`;
-    c.innerHTML = modo === "curso" ? secActivo : secEnc + secComo;
+    const pendiente=j.corte_previo_pendiente;
+    const alerta=pendiente?`<section class="card"><h3>Corte anterior pendiente</h3><p class="note">Revisar ${esc(pendiente.turno)} del ${esc(diaTxt(pendiente.dia))}. Hay movimientos sin corte; no se generó uno automático.</p></section>`:"";
+    const motivos={horario:"Fin de horario",corte:"Corte entregado",manual:"Salida manual",inactividad:"Inactividad",administracion:"Cierre remoto",liberacion:"Liberación administrativa"};
+    const historial=`<section class="card"><h3>Historial de sesiones</h3><p class="note">Últimos 30 accesos registrados desde esta actualización.</p>${(j.historial_sesiones||[]).map(x=>`<p class="note"><b>${esc(x.persona)}</b> · ${esc(x.turno)} · ${esc(diaTxt(x.dia))} · ${esc(new Date(x.desde).toLocaleString("es-MX",{timeZone:"America/Mexico_City"}))} — ${x.fin?esc(motivos[x.motivo]||x.motivo)+" · "+esc(new Date(x.fin).toLocaleString("es-MX",{timeZone:"America/Mexico_City"})):"Sesión vigente"}</p>`).join("")||'<p class="note">Sin sesiones registradas.</p>'}</section>`;
+    c.innerHTML = modo === "curso" ? alerta+secActivo : secEnc + historial + secComo;
+    c.querySelectorAll("[data-cerrar-sesion]").forEach(b=>b.addEventListener("click",async()=>{
+      const clave=b.dataset.cerrarSesion;
+      if(!await EC.confirmar("¿Cerrar sesión de "+clave+"?","Se exigirá su PIN nuevamente; no se libera el turno ni se entrega un corte.","Cerrar sesión",true))return;
+      try{await post("turno/sesiones/cerrar",{clave});toast("Sesión revocada");vistaTablet(modo);}catch(e){if(e.message!=="sesion")toast(e.message);}
+    }));
     if (modo !== "curso") { const act = j.personas.filter(p => p.activo).length, sinPin = j.personas.filter(p => p.activo && !p.tiene_pin).length; EC.bloqueInfo("config", "tablet", { valor: act, texto: sinPin ? `${sinPin} sin PIN` : act === 1 ? "encargado activo" : "encargados activos" }); }
     const errDe = clave => c.querySelector(`[data-err="${CSS.escape(clave)}"]`);
     const guardar = async (clave, datos, msg = "Guardado") => {
@@ -497,7 +506,7 @@ window.interpretarAgenda = function (texto, hoy) {
       try { await post("turno/personas" + (clave ? "/" + encodeURIComponent(clave) : ""), datos); toast(msg); st.personas = null; vistaTablet(); return true; }
       catch (er) { if (er.message !== "sesion") { if (e) e.textContent = er.message; else toast(er.message); } return false; }
     };
-    if (modo === "curso") { const cerr = $("#t-cerrar"); if (cerr) cerr.addEventListener("click", async () => { if (!(await EC.confirmar(`¿Cerrar el turno de ${act.persona} sin corte?`, "Su sesión se cierra y la tablet queda libre.", "Cerrar turno", true))) return; try { await post("turno/cerrar", {}); toast("Turno cerrado"); vistaTablet("curso"); } catch (e) { if (e.message !== "sesion") toast(e.message); } }); return; }
+    if (modo === "curso") { const cerr = $("#t-cerrar"); if (cerr) cerr.addEventListener("click", async () => { if (!(await EC.confirmar(`¿Cerrar el turno de ${act.persona} sin corte?`, "Su sesión se cierra y la tablet queda libre.", "Cerrar turno", true))) return; try { await post("turno/cerrar", {persona:act.persona,dia:act.dia,turno:act.turno}); toast("Turno cerrado"); vistaTablet("curso"); } catch (e) { if (e.message !== "sesion") toast(e.message); } }); return; }
     c.querySelectorAll("form[data-nombre]").forEach(f => f.addEventListener("submit", ev => { ev.preventDefault(); guardar(f.dataset.nombre, { nombre: f.nombre.value }, "Nombre guardado"); }));
     c.querySelectorAll("form[data-pin]").forEach(f => f.addEventListener("submit", ev => {
       ev.preventDefault();

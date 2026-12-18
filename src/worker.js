@@ -17,6 +17,7 @@ import { sincronizarCaja, cierreMensualCaja } from "./caja.js";
 import { recordatoriosAgenda, resumenDiarioAgenda, limpiarAgenda } from "./agenda.js";
 import TURNO_HTML from "./turno.html";
 import { turnoRuta } from "./turno.js";
+import { vencerSesiones } from "./turno-sesion.js";
 import { reportesMes } from "./reporte.js";
 import { limpiarBitacora } from "./bitacora.js";
 
@@ -105,6 +106,7 @@ export default {
     }
     // Cada 10 minutos: ingresos del mes desde la hoja de Google (y cierre al cambiar de mes)
     if (event.cron === "*/10 * * * *") {
+      ctx.waitUntil(vencerSesiones(env).catch(e=>console.error("vencer sesiones",tipoErrorSeguro(e))));
       ctx.waitUntil((async () => {
         await recordatoriosAgenda(env, llamarScript).catch(e => console.error("recordatorios agenda", e && e.message));
         // Fotos y PDFs: de KV a la carpeta dedicada de Google Drive

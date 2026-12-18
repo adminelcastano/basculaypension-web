@@ -21,3 +21,28 @@ export function diaDeTurno(turno, ahora = new Date()) {
   return dia;
 }
 
+
+// Horarios operativos de Tapachula. La noche pertenece al día en que comienza.
+// Se admiten entradas 30 minutos antes y solo corte durante los 15 minutos de entrega.
+export function ventanaTurno(dia, turno) {
+  const horas = {"MAÑANA":[6,14],"TARDE":[14,22],"NOCHE":[22,30]}[turno];
+  if (!horas || !/^\d{4}-\d{2}-\d{2}$/.test(dia)) return null;
+  const base = Date.parse(dia+"T00:00:00Z");
+  if (!Number.isFinite(base) || new Date(base).toISOString().slice(0,10)!==dia) return null;
+  // Convertir hora civil local a instante UTC usando la zona del proyecto.
+  const instante = h => {
+    const objetivo = base + h*3600e3;
+    let n = objetivo;
+    for(let i=0;i<3;i++){
+      const x = local(new Date(n));
+      n += objetivo - (Date.parse(x.dia+"T00:00:00Z")+x.h*3600e3);
+    }
+    return n;
+  };
+  const inicio = instante(horas[0]), fin = instante(horas[1]);
+  return {inicio:inicio-30*60e3, aviso:fin-15*60e3, fin, vence:fin+15*60e3};
+}
+export function faseTurno(dia, turno, ahora=Date.now()) {
+  const v=ventanaTurno(dia,turno);
+  return !v || ahora < v.inicio || ahora >= v.vence ? "fuera" : ahora >= v.fin ? "entrega" : "normal";
+}

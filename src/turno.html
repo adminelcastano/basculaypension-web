@@ -152,10 +152,16 @@
   const colaAnterior = () => { const v = leerLS("turno:cola", []); return Array.isArray(v) ? v.length : 0; };
   async function api(ruta, datos, opciones = {}) {
     if (datos !== undefined && !datos.uid && ruta !== "entrar" && ruta !== "salir") datos = { ...datos, uid: nuevoUid() };
-    const op = datos === undefined ? {} : { method: "POST", headers: { "Content-Type": "application/json", "X-Turno": "1" }, body: JSON.stringify(datos) };
     const actor = E ? { persona: E.persona, turno: E.turno, dia: E.dia } : null;
+    const generacion=sesionGeneracion;
+    if(actor && datos!==undefined && ruta!=="entrar" && ruta!=="salir"){
+      if(revisarHorario()) throw new Error("La sesión terminó. Los datos guardados siguen pendientes.");
+      if(E.fin_turno && horaSesion()>=E.fin_turno && ruta!=="corte") throw new Error("Terminó el horario. Solo puedes entregar el corte.");
+      datos={...datos,contexto_turno:actor};
+    }
+    const op = datos === undefined ? {} : { method: "POST", headers: { "Content-Type": "application/json", "X-Turno": "1" }, body: JSON.stringify(datos) };
     let r, j;
-    try { r = await fetch("/turno/api/" + ruta, { credentials: "same-origin", ...op }); }
+    try { r = await fetch("/turno/api/" + ruta, { credentials: "same-origin", ...op, signal:opciones.signal }); }
     catch {
       if (datos !== undefined && opciones.cola !== false && actor && E &&
           actor.persona === E.persona && actor.turno === E.turno && actor.dia === E.dia && COLA_RUTAS.test(ruta)) {
@@ -174,7 +180,8 @@
       throw Object.assign(new Error("Sin conexión. Revisa el internet y vuelve a intentar."), { red: true });
     }
     try { j = await r.json(); } catch { j = { ok: false, error: r.status === 401 || r.status === 403 ? "La tablet perdió el acceso. Recarga la página." : "Error del servidor (" + r.status + ")." }; }
-    if (j.sesion === false) { mostrarEntrada(); throw new Error(j.error); }
+    if(generacion!==sesionGeneracion && actor) throw new Error("La sesión cambió.");
+    if (j.sesion === false) { marcarBloqueo(); mostrarEntrada(); throw new Error(j.error); }
     if (!j.ok) throw Object.assign(new Error(j.error || "Error"), { datos: j });
     return j;
   }
@@ -186,10 +193,51 @@
 
   // ======================= Entrada =======================
   let elegido = null, turnoElegido = null, pin = "";
-  let sesionGeneracion = 0;
+  let sesionGeneracion = 0, desfaseSesion=0, avisoHorario=0, comprobandoSesion=false;
+  const horaSesion=()=>Date.now()+desfaseSesion;
+  function marcarBloqueo(){ guardarLS("turno:requiere-pin",true); }
+  function pendientesAnteriores(){
+    if(!E) return 0;
+    let n=0;
+    try{
+      for(let i=0;i<localStorage.length;i++){
+        const k=localStorage.key(i);
+        if(k?.startsWith("turno:cola:"+E.persona+":") && k!==colaClave()) n+=(leerLS(k,[])||[]).length;
+        if(k?.startsWith("turno:borrador:"+E.persona+":") && k!==`turno:borrador:${E.persona}:${E.dia}:${E.turno}`) n++;
+      }
+    }catch{}
+    return n;
+  }
+  function bloquearLocal(mensaje){
+    const n=cola().length;
+    marcarBloqueo();
+    mostrarEntrada();
+    if(mensaje) toast(mensaje+(n?" Hay envíos guardados; solicita revisión a administración.":""),true);
+  }
+  function revisarHorario(){
+    if(!E || !E.vence_sesion) return false;
+    const ahora=horaSesion();
+    if(ahora>=E.vence_sesion){bloquearLocal("Horario terminado. Entra con tu PIN.");return true;}
+    if(ahora>=E.fin_turno && avisoHorario<2){avisoHorario=2;toast("Terminó tu turno. Solo puedes entregar el corte hasta el cierre de sesión.",true);}
+    else if(ahora>=E.fin_turno-15*60e3 && avisoHorario<1){avisoHorario=1;toast("Faltan 15 minutos o menos. Guarda tus pendientes y entrega el corte.",true);}
+    return false;
+  }
+  async function comprobarSesion(){
+    if(!E || comprobandoSesion || revisarHorario())return;
+    comprobandoSesion=true;
+    const anterior=E;
+    try{
+      const j=await api("sesion");
+      if(!E || E.persona!==anterior.persona || E.dia!==anterior.dia || E.turno!==anterior.turno)return;
+      if(j.persona!==E.persona || j.dia!==E.dia || j.turno!==E.turno){bloquearLocal("Cambió el encargado. Entra con tu PIN.");return;}
+      desfaseSesion=j.servidor_ahora-Date.now();
+      E.fin_turno=j.fin_turno;E.vence_sesion=j.vence_sesion;
+      revisarHorario();
+    }catch{}finally{comprobandoSesion=false;}
+  }
   async function mostrarEntrada() {
     sesionGeneracion++; // invalida cargas anteriores al cambio de PIN o salida
-    colaBloqueada = false;
+    colaBloqueada = false; avisoHorario=0; desfaseSesion=0;
     guardarLS("turno:estado", null); // borra estado legado con datos privados
     if (castaVisor?.open) castaFotoCerrar(true);
     const hojaPrivada = sec().querySelector("dialog.casta-sheet[open]"); if (hojaPrivada) hojaPrivada.close();
@@ -248,6 +296,7 @@
             "Sí, estoy comenzando este turno", "Revisar turno anterior")) return;
           await api("entrar", { ...ingreso, confirmar_turno_pendiente:true }, { cola:false });
         }
+        guardarLS("turno:requiere-pin",null);
         pedirInicio = true;
         await abrirApp();
       }
@@ -305,10 +354,12 @@
       const nuevo = await api("estado");
       if (generacion !== sesionGeneracion) throw new Error("La sesión cambió durante la carga.");
       if (E && (E.persona !== nuevo.persona || E.turno !== nuevo.turno || E.dia !== nuevo.dia)) {
-        Object.keys(hilos).forEach(k => delete hilos[k]); hilosAb.clear(); castaFotoActual.clear();
-        colaBloqueada = false;
+        bloquearLocal("Cambió la identidad. Entra con tu PIN.");
+        throw new Error("La sesión cambió.");
       }
       E = nuevo;
+      if(Number.isFinite(E.servidor_ahora)) desfaseSesion=E.servidor_ahora-Date.now();
+      if(revisarHorario()) throw new Error("Horario terminado.");
       sinRed = false;
       guardarLS("turno:estado", null);
       setTimeout(revisarVersion, 0);
@@ -333,7 +384,8 @@
         if (it.persona !== persona || it.turno !== turno || it.dia !== dia) {
           toast("Hay un envío de otra sesión. No se enviará automáticamente.", true); break;
         }
-        try { await api(it.ruta, it.datos, { cola: false }); n++; }
+        let resultado;
+        try { resultado=await api(it.ruta, it.datos, { cola: false }); n++; }
         catch (e) {
           if (e.red || !E || (e.datos && e.datos.sesion === false)) break;
           colaBloqueada = true;
@@ -342,6 +394,7 @@
         }
         if (!E || E.persona !== persona || E.turno !== turno || E.dia !== dia) break;
         l = cola(); l.shift(); if (!guardarCola(l)) break;
+        if(resultado.sesion_cerrada){bloquearLocal("Corte entregado. Sesión cerrada.");return;}
       }
       if (!l.length && E && E.persona === persona && E.turno === turno && E.dia === dia) colaBloqueada = false;
       if (n && E && E.persona === persona && E.turno === turno && E.dia === dia) {
@@ -359,7 +412,7 @@
   }
   function pintarRed() {
     const el = $("#red"); if (!el) return;
-    const n = cola().length, antiguos = colaAnterior();
+    const n = cola().length, antiguos = colaAnterior()+pendientesAnteriores();
     el.hidden = !n && !sinRed && !antiguos;
     el.textContent = (sinRed ? "Sin internet" : "") +
       (n ? ` · ${n} por enviar` : "") +
@@ -1253,6 +1306,12 @@
       const aviso = "";
       const nombreTurno = TURNO_TXT[E.turno] || E.turno.toLowerCase();
       if (!(await confirmar(c ? "¿Corregir corte de " + nombreTurno + "?" : "¿Entregar corte de " + nombreTurno + "?", `¡Verifica el turno y el día! Estás registrando el corte de la ${nombreTurno} del ${diaTxt(E.dia)}, NO el de otro turno. Cambio inicial: ${dinero(ci || 0)}. Efectivo físico contado: ${dinero(ef)}. Entrega a administración: ${dinero(num(f.sobre.value))}. Retiros: ${dinero(rts.reduce((a, r) => a + num(r.monto), 0))}. Cambio para el siguiente turno: ${dinero(num(f.cambio_sig.value))}.${aviso} Queda registrado a tu nombre.`, c ? "Corregir" : "Entregar"))) return;
+      if(!E || revisarHorario())return;
+      if(cola().length){
+        await enviarCola();
+        if(!E)return;
+        if(cola().length){const err=$("#err-corte");if(err)err.textContent="Hay registros pendientes de enviar. Resuélvelos con administración antes de entregar el corte.";return;}
+      }
       if (!c && E.corte_previo_pendiente) {
         $("#err-corte").textContent = "Falta el corte del turno anterior. Consulta a administración antes de cerrar éste.";
         return;
@@ -1280,9 +1339,8 @@
         }
         guardarLS(llaveB, null);
         if (r.enCola) { b.disabled = false; toast("Sin internet: el corte se guardó en la tablet y se enviará al volver la conexión."); return; }
-        await cargar(); verCorte();
-        if (await confirmar("Corte entregado", "¿Ya terminaste tu turno? Al salir, el siguiente encargado entra con su PIN.", "Terminar turno", "Seguir aquí")) salir();
-      } catch (er) { $("#err-corte").textContent = errores(er); b.disabled = false; }
+        bloquearLocal("Corte entregado. Sesión cerrada.");
+      } catch (er) { const err=$("#err-corte");if(err)err.textContent=errores(er); b.disabled = false; }
     });
   }
 
@@ -1767,9 +1825,13 @@
     return new Promise(ok => { d.onclose = () => ok(d.returnValue === "si"); d.returnValue = ""; d.showModal(); });
   }
   // ---------- Salida ----------
-  async function salir() {
-    try { await api("salir", {}); } catch {}
-    sec().innerHTML = ""; mostrarEntrada();
+  async function salir(motivo="manual") {
+    if(!E)return;
+    const ctrl=new AbortController(), limite=setTimeout(()=>ctrl.abort(),3000);
+    entrando=true;
+    const peticion=api("salir",{motivo},{cola:false,signal:ctrl.signal}).catch(()=>{});
+    bloquearLocal("Sesión cerrada en esta tablet.");
+    try{await peticion;}finally{clearTimeout(limite);entrando=false;}
   }
   $("#terminar").addEventListener("click", async () => {
     const pend = E && !E.corte;
@@ -1777,13 +1839,14 @@
       ? "Puedes salir y volver después, pero nadie más podrá entrar a la tablet hasta que entregues el corte de este turno."
       : "Se cerrará tu sesión en la tablet.", pend ? "Salir" : "Terminar turno")) salir();
   });
-  // La sesión dura el turno completo: solo se cierra sola tras 8 horas sin tocar la tablet
+  // El horario absoluto se comprueba aunque haya formularios abiertos.
   let ultimo = Date.now(), ultRef = Date.now();
   ["pointerdown", "keydown"].forEach(ev => document.addEventListener(ev, () => { ultimo = Date.now(); }, { passive: true }));
   setInterval(() => {
     if (!E) return;
-    // La sesión dura todo el turno (8 horas): solo se cierra sola tras 8 horas sin tocar la tablet
-    if (Date.now() - ultimo > 8 * 3600e3) { salir(); toast("Sesión cerrada por inactividad."); return; }
+    if(revisarHorario())return;
+    comprobarSesion();
+    if (Date.now() - ultimo > 8 * 3600e3) { salir("inactividad"); return; }
     // Cada minuto se actualizan avisos, tareas e incidencias si no hay un formulario a medio llenar
     const ocupado = $("#dlg").open || !!sec().querySelector("dialog.casta-sheet[open]") || (document.activeElement && /INPUT|TEXTAREA|SELECT/.test(document.activeElement.tagName));
     if (!ocupado && Date.now() - ultRef > 60e3) {
@@ -1795,8 +1858,13 @@
     }
   }, 20e3);
 
-  // Al abrir: si ya hay sesión, directo al turno
+  // Al reanudar una tablet suspendida, validar antes de continuar.
+  document.addEventListener("visibilitychange",()=>{if(!document.hidden){revisarHorario();comprobarSesion();}});
+  addEventListener("pageshow",()=>{revisarHorario();comprobarSesion();});
+  addEventListener("focus",()=>{revisarHorario();comprobarSesion();});
+  addEventListener("storage",e=>{if(e.key==="turno:requiere-pin" && e.newValue==="true" && E)bloquearLocal("Sesión cerrada.");});
   (async () => {
+    if(leerLS("turno:requiere-pin",false)){mostrarEntrada();return;}
     try { await abrirApp(); } catch { mostrarEntrada(); }
   })();
 })();

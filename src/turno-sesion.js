@@ -1,3 +1,25 @@
+import { ventanaTurno, faseTurno } from "./turno-tiempo.js";
+
+// Registro independiente de caja. No contiene PIN, cookies ni importes.
+export async function asegurarRegistroSesiones(env) {
+  await env.DB.prepare(`CREATE TABLE IF NOT EXISTS turno_sesiones (
+    id TEXT PRIMARY KEY, persona TEXT NOT NULL, dia TEXT NOT NULL, turno TEXT NOT NULL,
+    desde INTEGER NOT NULL, vence INTEGER NOT NULL, fin INTEGER, motivo TEXT)`).run();
+  await env.DB.prepare("CREATE INDEX IF NOT EXISTS turno_sesiones_pendientes ON turno_sesiones(fin, vence)").run();
+}
+export async function vencerSesiones(env, ahora=Date.now()) {
+  await asegurarRegistroSesiones(env);
+  await env.DB.prepare("UPDATE turno_sesiones SET fin=vence, motivo='horario' WHERE fin IS NULL AND vence<=?").bind(ahora).run();
+}
+export function cierreSesionSQL(env, id, motivo, ahora=Date.now()) {
+  return env.DB.prepare("UPDATE turno_sesiones SET fin=CASE WHEN vence<=? THEN vence ELSE ? END, motivo=CASE WHEN vence<=? THEN 'horario' ELSE ? END WHERE id=? AND fin IS NULL")
+    .bind(ahora,ahora,ahora,motivo,id);
+}
+export function cierrePersonaSQL(env, persona, motivo, ahora=Date.now()) {
+  return env.DB.prepare("UPDATE turno_sesiones SET fin=CASE WHEN vence<=? THEN vence ELSE ? END, motivo=CASE WHEN vence<=? THEN 'horario' ELSE ? END WHERE persona=? AND fin IS NULL")
+    .bind(ahora,ahora,ahora,motivo,persona);
+}
+
 // Sesiones firmadas de Turno; sin estado de usuario global ni divulgación de tokens.
 // Las validaciones JWT/Cloudflare Access siguen a cargo del Worker antes de llegar aquí.
 export function crearSesionesTurno({ crypto, enc, hex, b64u, deB64u, SESION_HORAS, igual, TURNOS, avatarValido, AVATARES, urlAvatar, leerPrefs }) {
@@ -14,7 +36,11 @@ async function firmar(env, datos) {
 }
 async function crearSesion(env, persona, turno, dia) {
   // La sal del PIN va en la sesión: si se cambia el PIN, las sesiones abiertas dejan de valer
-  const datos = b64u(JSON.stringify({ p: persona.clave, t: turno, d: dia, s: persona.pin_sal.slice(0, 8), g: persona.ses_gen || 0, e: Date.now() + SESION_HORAS * 3600e3 }));
+  const ahora=Date.now(), v=ventanaTurno(dia,turno);
+  if(!v || faseTurno(dia,turno,ahora)==="fuera") return null;
+  const id=crypto.randomUUID(), vence=Math.min(v.vence,ahora+SESION_HORAS*3600e3);
+  const datos = b64u(JSON.stringify({ p: persona.clave, t: turno, d: dia, s: persona.pin_sal.slice(0, 8), g: persona.ses_gen || 0, e: vence, id }));
+  await env.DB.prepare("INSERT INTO turno_sesiones(id,persona,dia,turno,desde,vence) VALUES(?,?,?,?,?,?)").bind(id,persona.clave,dia,turno,ahora,vence).run();
   return datos + "." + await firmar(env, datos);
 }
 function leerCookie(cab, nombre) {
@@ -26,11 +52,22 @@ async function sesionActual(request, env) {
   const [datos, firma] = v.split(".");
   if (!datos || !firma || !igual(firma, await firmar(env, datos))) return null;
   let s; try { s = JSON.parse(deB64u(datos)); } catch { return null; }
-  if (!s.e || s.e < Date.now() || !TURNOS.includes(s.t)) return null;
+  const ahora=Date.now(), v=ventanaTurno(s.d,s.t);
+  // Las cookies del formato anterior necesitan un nuevo PIN una sola vez.
+  if (!s.id || !s.e || !v || !TURNOS.includes(s.t)) return null;
+  if (s.e<=ahora || faseTurno(s.d,s.t,ahora)==="fuera") {
+    if(s.e<=ahora || v.vence<=ahora) await cierreSesionSQL(env,s.id,"horario",ahora).run();
+    return null;
+  }
+  const registro=await env.DB.prepare("SELECT persona,dia,turno,vence,fin FROM turno_sesiones WHERE id=?").bind(s.id).first();
+  if(!registro || registro.fin!==null || registro.persona!==s.p || registro.dia!==s.d || registro.turno!==s.t || registro.vence!==s.e) return null;
   const persona = await env.DB.prepare("SELECT clave, nombre, pin_sal, activo, avatar, avatar_base, foto_ver, prefs, ses_gen FROM turno_personas WHERE clave = ?").bind(s.p).first();
   if (!persona || !persona.activo || !persona.pin_sal || persona.pin_sal.slice(0, 8) !== s.s) return null;
   if ((s.g || 0) !== (persona.ses_gen || 0)) return null;
-  return { persona: persona.clave, nombre: persona.nombre || persona.clave, avatar: avatarValido(persona.avatar), avatar_base: Object.hasOwn(AVATARES, persona.avatar_base) ? persona.avatar_base : null, avatar_url: urlAvatar(persona), tiene_foto: !!persona.foto_ver, prefs: leerPrefs(persona.prefs), turno: s.t, dia: s.d };
+  const resultado = { fin_turno:v.fin, vence_sesion:s.e, servidor_ahora:ahora, persona: persona.clave, nombre: persona.nombre || persona.clave, avatar: avatarValido(persona.avatar), avatar_base: Object.hasOwn(AVATARES, persona.avatar_base) ? persona.avatar_base : null, avatar_url: urlAvatar(persona), tiene_foto: !!persona.foto_ver, prefs: leerPrefs(persona.prefs), turno: s.t, dia: s.d };
+  // El identificador interno no debe viajar en /estado ni en respuestas.
+  Object.defineProperty(resultado,"sid",{value:s.id});
+  return resultado;
 }
 const cookie = (valor, maxAge) => `turno_ses=${valor}; Path=/turno; HttpOnly; Secure; SameSite=Strict; Max-Age=${maxAge}`;
 
