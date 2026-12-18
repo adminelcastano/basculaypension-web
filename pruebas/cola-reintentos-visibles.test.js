@@ -12,9 +12,9 @@ function pintarPara({ persona = "ANA", pendientes = 2, bloqueada = false, envian
   const E = persona ? { persona, turno: "MAÑANA", dia: "2026-10-19" } : null;
   const $ = () => el, document = { createElement: () => ({ dataset: {} }) };
   const cola = () => Array.from({ length: pendientes }, () => ({}));
-  const colaAnterior = () => 0;
-  const fn = new Function("E", "cola", "colaAnterior", "sinRed", "colaBloqueada", "enviando", "$", "document",
-    html.slice(inicio, fin) + "\nreturn pintarRed;")(E, cola, colaAnterior, false, bloqueada, enviando, $, document);
+  const colaAnterior = () => 0, pendientesAnteriores=()=>0;
+  const fn = new Function("E", "cola", "colaAnterior", "pendientesAnteriores", "sinRed", "colaBloqueada", "enviando", "$", "document",
+    html.slice(inicio, fin) + "\nreturn pintarRed;")(E, cola, colaAnterior, pendientesAnteriores, false, bloqueada, enviando, $, document);
   fn();
   return el;
 }
@@ -50,4 +50,22 @@ test("A-08: rechazos no eliminan los registros ni cruzan identidades", () => {
   assert.match(fuente, /break; \/\/ no descartar mensajes, fotos ni registros rechazados/);
   assert.match(fuente, /E\.persona === persona && E\.turno === turno && E\.dia === dia/);
   assert.match(html, /colaBloqueada = false;/);
+});
+
+test("Los pendientes históricos se cuentan solo para el encargado autenticado",()=>{
+ const inicio=html.indexOf("  function pendientesAnteriores(){"), fin=html.indexOf("  function bloquearLocal",inicio);
+ assert.ok(inicio>=0&&fin>inicio);
+ const datos=new Map([
+  ["turno:cola:ANA:NOCHE:2026-10-18",[{},{}]],
+  ["turno:cola:ANA:MAÑANA:2026-10-19",[{}]],
+  ["turno:borrador:ANA:2026-10-18:NOCHE",{}],
+  ["turno:borrador:ANA:2026-10-19:MAÑANA",{}],
+  ["turno:cola:OTRO:NOCHE:2026-10-18",[{}]],
+  ["turno:borrador:OTRO:2026-10-18:NOCHE",{}]
+ ]);
+ const E={persona:"ANA",dia:"2026-10-19",turno:"MAÑANA"};
+ const localStorage={length:datos.size,key:i=>[...datos.keys()][i]};
+ const contar=actor=>new Function("E","localStorage","leerLS","colaClave",html.slice(inicio,fin)+";return pendientesAnteriores();")(actor,localStorage,(k,d)=>datos.get(k)??d,()=>"turno:cola:ANA:MAÑANA:2026-10-19");
+ assert.equal(contar(E),3);
+ assert.equal(contar(null),0);
 });
