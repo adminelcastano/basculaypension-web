@@ -1,5 +1,5 @@
 // Continuidad operativa: un bloqueo de tablet no es un corte contable.
-import { ventanaTurno, local, sumaDias } from "./turno-tiempo.js";
+import { ventanaTurno, local, sumaDias, turnoEnCurso, diaDeTurno } from "./turno-tiempo.js";
 export async function asegurarContinuidad(env) {
   await env.DB.prepare(`CREATE TABLE IF NOT EXISTS turno_cierre_incidencias (
     dia TEXT NOT NULL, turno TEXT NOT NULL, persona TEXT NOT NULL, desde TEXT NOT NULL,
@@ -32,5 +32,6 @@ export async function cortesPendientes(env, ahora=Date.now()) {
   const sql=fuentes.map(([tabla,extra])=>`SELECT dia,turno FROM ${tabla} WHERE dia>=? AND turno IN ('MAÑANA','TARDE','NOCHE') ${extra}`).join(" UNION ");
   const r=await env.DB.prepare(`SELECT p.dia,p.turno FROM (${sql}) p WHERE NOT EXISTS(SELECT 1 FROM turno_cortes c WHERE c.dia=p.dia AND c.turno=p.turno)
     ORDER BY p.dia DESC, CASE p.turno WHEN 'NOCHE' THEN 3 WHEN 'TARDE' THEN 2 ELSE 1 END DESC`).bind(...fuentes.map(()=>desde)).all();
-  return r.results.filter(x=>{const v=ventanaTurno(x.dia,x.turno);return v && ahora>=v.fin;});
+  const fecha=new Date(ahora), turno=turnoEnCurso(fecha), dia=diaDeTurno(turno,fecha), orden=["MAÑANA","TARDE","NOCHE"];
+  return r.results.filter(x=>x.dia<dia || x.dia===dia && orden.indexOf(x.turno)<orden.indexOf(turno));
 }

@@ -348,8 +348,8 @@ export async function turnoRuta(request, env, url, h) {
       else if (ab.persona !== clave || ab.dia !== diaNuevo || ab.turno !== turno) {
         const cual = `del turno de la ${String(ab.turno).toLowerCase()} del ${ab.dia.slice(8, 10)}/${ab.dia.slice(5, 7)}`;
         return json({ ok: false, error: ab.persona === clave
-          ? `Primero entrega el corte ${cual}: entra eligiendo ese turno.`
-          : `Falta el corte ${cual}, que abrió ${ab.persona}. ${ab.persona} debe entrar y entregarlo, o la administración puede liberarlo desde el panel.`, turno_abierto: { persona: ab.persona, dia: ab.dia, turno: ab.turno } }, 409);
+          ? `Ya tienes un turno en curso ${cual}. Selecciona el turno correcto o pide ayuda a administración.`
+          : `El turno en curso pertenece a ${ab.persona}. Si hay un relevo dentro del mismo turno, administración puede liberar el acceso.`, turno_abierto: { persona: ab.persona, dia: ab.dia, turno: ab.turno } }, 409);
       }
     }
     const corteExistente = await env.DB.prepare("SELECT 1 FROM turno_cortes WHERE dia = ? AND turno = ?").bind(diaNuevo, turno).first();
