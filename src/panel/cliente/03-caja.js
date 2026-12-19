@@ -84,6 +84,8 @@
             (anterior.extra?.n || 0) + (anterior.adminMovs?.n || 0))) return [];
         return [{ corte:c, anterior }];
       });
+      const pendientes = cortesOperativos.filter(x=>!x.conteo && (x.registros||x.n_gastos||x.cambio?.n||x.extra?.n||x.adminMovs?.n) && (x.dia<ahora.dia || x.dia===ahora.dia && TURNOS_ORDEN.indexOf(x.turno)<TURNOS_ORDEN.indexOf(ahora.turno)));
+      const avisoPendientes = pendientes.length ? `<div class="card" style="margin:0 0 14px"><b>Cortes pendientes · ${pendientes.length}</b><p class="note">Revisa cada turno. Si ya conoces el reparto real, regístralo en Entregas → Capturar entregas de turnos sin tablet.</p>${pendientes.map(x=>`<button class="item" type="button" data-k="${esc(clave(x))}">${esc(diaTxt(x.dia))} · ${esc(TURNO_TXT[x.turno])} · Revisar</button>`).join("")}</div>` : "";
       const avisoCortes = cortesParaRevisar.length
         ? `<div class="card" role="alert" style="margin:0 0 14px;border-color:#ff9f0a">
              <b>Revisar cierres y turnos</b>
@@ -120,7 +122,7 @@
       // Un grupo por día, con el total de ingresos del día en el encabezado
       const grupos = [];
       for (const c of cortesOperativos) { const g = grupos[grupos.length - 1]; if (g && g.dia === c.dia) g.cs.push(c); else grupos.push({ dia: c.dia, cs: [c] }); }
-      lista.innerHTML = avisoSinTurno + avisoCortes + grupos.map(g => `<div class="cgrupo"><h3 class="cdia"><span>${esc(diaTxt(g.dia))}</span><span>${dinero(g.cs.reduce((t, c) => t + (c.efectivo || 0) + (c.tarjeta || 0), 0))}</span></h3>${g.cs.map(fila).join("")}</div>`).join("");
+      lista.innerHTML = avisoSinTurno + avisoPendientes + avisoCortes + grupos.map(g => `<div class="cgrupo"><h3 class="cdia"><span>${esc(diaTxt(g.dia))}</span><span>${dinero(g.cs.reduce((t, c) => t + (c.efectivo || 0) + (c.tarjeta || 0), 0))}</span></h3>${g.cs.map(fila).join("")}</div>`).join("");
     } catch (e) { if (solicitud === secuenciaCaja && e.message !== "sesion") lista.innerHTML = `<p class="empty">No se pudo cargar: ${esc(e.message)}</p>`; }
   }
 

@@ -83,24 +83,26 @@ test("Servidor comprueba la falta también al cerrar, conserva PIN y no revela e
   const worker=readFileSync(new URL("../src/turno.js",import.meta.url),"utf8");
   const html=readFileSync(new URL("../src/turno.html",import.meta.url),"utf8");
   const bloque=worker.slice(worker.indexOf('if (partes[0] === "corte" && request.method === "POST")'));
-  assert.match(worker,/turnoPrevioSinCorte\(env, diaNuevo, turno\)/);
-  assert.match(worker,/requiere_confirmacion_anterior: true/);
+  assert.match(worker,/liberarTurnoVencido\(env,ahora.getTime\(\)\)/);
+  assert.doesNotMatch(worker,/requiere_confirmacion_anterior: true/);
   assert.match(bloque,/turnoPrevioSinCorte\(env, s.dia, s.turno\)/);
-  assert.match(bloque,/No puedes entregar este corte/);
+  assert.doesNotMatch(bloque,/No puedes entregar este corte/);
+  assert.match(bloque,/corte_anterior_pendiente: anteriorPendiente/);
   assert.match(bloque,/requiere_confirmacion_anticipada: true/);
   assert.match(bloque,/confirmar_cierre_anticipado/);
   assert.match(worker,/pinCorrecto\(pin, p.pin_sal, p.pin_hash\)/);
   assert.match(html,/¿Qué turno estás abriendo\?/);
-  assert.match(html,/Corte del turno anterior pendiente/);
+  assert.match(html,/Corte anterior pendiente/);
   assert.match(html,/¡Verifica el turno y el día!/);
   assert.match(html,/confirmar_cierre_anticipado: anticipado/);
-  assert.match(html,/E\.corte_previo_pendiente/);
+  assert.match(html,/E\.corte_previo_aviso/);
+  assert.doesNotMatch(html,/if \(!c && E\.corte_previo_pendiente\)/);
   assert.match(html,/const colaClave = \(\) => E && E\.persona && E\.turno && E\.dia/);
   assert.doesNotMatch(worker,/UPDATE caja_mov SET turno/);
   const caja=readFileSync(new URL("../src/panel/cliente/03-caja.js",import.meta.url),"utf8");
   assert.match(caja,/const cortesParaRevisar = j\.cortes\.flatMap/);
   assert.match(caja,/Revisar cierres y turnos/);
-  assert.match(caja,/lista\.innerHTML = avisoSinTurno \+ avisoCortes \+ grupos\.map/);
+  assert.match(caja,/lista\.innerHTML = avisoSinTurno \+ avisoPendientes \+ avisoCortes \+ grupos\.map/);
 });
 
 test("Ningún cambio presupone valores contables de las personas reales",()=>{

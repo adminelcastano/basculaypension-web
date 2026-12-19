@@ -46,3 +46,9 @@ export function faseTurno(dia, turno, ahora=Date.now()) {
   const v=ventanaTurno(dia,turno);
   return !v || ahora < v.inicio || ahora >= v.vence ? "fuera" : ahora >= v.fin ? "entrega" : "normal";
 }
+
+// Sugerencia de la tablet: turno que realmente está trabajando, no el siguiente anticipado.
+export function turnoEnCurso(ahora=new Date()) {
+  const {h}=local(ahora);
+  return h>=6 && h<14?"MAÑANA":h>=14 && h<22?"TARDE":"NOCHE";
+}
