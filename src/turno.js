@@ -1,8 +1,9 @@
 import { crearSesionesTurno, asegurarRegistroSesiones, vencerSesiones, cierreSesionSQL, cierrePersonaSQL } from "./turno-sesion.js";
 import CSS_TURNO from "./turno-estilos.css";
 import { crearPinTurno } from "./turno-pin.js";
-import { TZ, local, sumaDias, turnoSugerido, diaDeTurno, ventanaTurno, faseTurno } from "./turno-tiempo.js";
+import { TZ, local, sumaDias, turnoSugerido, turnoEnCurso, diaDeTurno, ventanaTurno, faseTurno } from "./turno-tiempo.js";
 import { turnoPrevioSinCorte, cierreAnticipado, asegurarExcepcionesCorte, excepcionCortePrevio } from "./turno-cierre-prevencion.js";
+import { asegurarContinuidad, liberarTurnoVencido, cortesPendientes } from "./turno-continuidad.js";
 export { turnoSugerido, diaDeTurno };
 import { guardarArchivo, leerArchivo, borrarArchivo } from "./fotos.js";
 import { leerPerfilAdmin, servirFotoAdmin } from "./perfil-admin.js";
@@ -123,12 +124,18 @@ export async function asegurarEsquemaTurno(env) {
   }
   await asegurarRegistroSesiones(env);
   await asegurarExcepcionesCorte(env);
+  await asegurarContinuidad(env);
   listo = true;
 }
 
 // ---------------------------------------------------------------------------
 // PIN y sesión
 // ---------------------------------------------------------------------------
+export async function mantenerTurnos(env) {
+  await asegurarEsquemaTurno(env);
+  await vencerSesiones(env);
+  await liberarTurnoVencido(env);
+}
 // Con el plan Workers Paid hay hasta 30 s de CPU por petición, así que el PIN se deriva con
 // 100 000 iteraciones de PBKDF2 (el máximo que admite Workers).
 // Formatos guardados: "v3$" (100 000, actual), "v2$" (2 000, plan gratuito) y sin prefijo (20 000).
@@ -236,7 +243,9 @@ async function estado(env, s) {
   // El aviso es operativo: indica turno y fecha pendientes, nunca importes esperados.
   const previo = corte ? null : await turnoPrevioSinCorte(env, s.dia, s.turno);
   const corte_previo_autorizado=await excepcionCortePrevio(env,s.dia,s.turno,previo);
-  const corte_previo_pendiente=corte_previo_autorizado?null:previo;
+  // Compatibilidad con tablet anterior: el aviso antiguo bloqueaba el envío.
+  const corte_previo_pendiente=null;
+  const corte_previo_aviso=previo;
   // Calendario de la tablet: tareas programadas para los encargados (de todos los turnos) de 5 semanas atrás a 10 adelante
   const desde = new Date(Date.parse(hoy + "T12:00:00Z") - 35 * 864e5).toISOString().slice(0, 10), hasta = new Date(Date.parse(hoy + "T12:00:00Z") + 70 * 864e5).toISOString().slice(0, 10);
   const calendario = (await env.DB.prepare(`SELECT id, titulo, detalle, fecha, hora, prioridad, turno, estado, hecho_por, cerrado, repetir, reporto FROM agenda_items
@@ -247,7 +256,7 @@ async function estado(env, s) {
     .bind(new Date(Date.now() - 3 * 864e5).toISOString()).all()).results;
   let categorias = [];
   try { categorias = (await listaCategorias(env)).map(c => c.etiqueta || c.nombre); } catch {}
-  return { ...s, hoy, personas, admin_perfil: await leerPerfilAdmin(env), acentos: ACENTOS, inicio: inicioCompleto, cambio_anterior: anterior || null, avisos, avisos_cursor: pagina.cursor, avisos_mas: pagina.mas, tareas, hechas, incidencias, compras, calendario, gastos, extras, admin_movs, corte: corte || null, corte_previo_pendiente, corte_previo_autorizado, areas: AREAS, conceptos: CONCEPTOS, conceptos_extra: CONCEPTOS_EXTRA, turnos: TURNOS, categorias };
+  return { ...s, hoy, personas, admin_perfil: await leerPerfilAdmin(env), acentos: ACENTOS, inicio: inicioCompleto, cambio_anterior: anterior || null, avisos, avisos_cursor: pagina.cursor, avisos_mas: pagina.mas, tareas, hechas, incidencias, compras, calendario, gastos, extras, admin_movs, corte: corte || null, corte_previo_pendiente, corte_previo_autorizado, corte_previo_aviso, areas: AREAS, conceptos: CONCEPTOS, conceptos_extra: CONCEPTOS_EXTRA, turnos: TURNOS, categorias };
 }
 
 // Versión de la página: si la tablet tiene abierta una versión vieja, se recarga sola
@@ -291,9 +300,10 @@ export async function turnoRuta(request, env, url, h) {
 
   if (partes[0] === "personas" && request.method === "GET") {
     const filas = (await env.DB.prepare("SELECT clave, nombre, avatar, foto_ver, pin_hash IS NOT NULL AS tiene_pin FROM turno_personas WHERE activo = 1 ORDER BY clave").all()).results;
+    await liberarTurnoVencido(env);
     let ab = await env.DB.prepare("SELECT persona, dia, turno FROM turno_abierto WHERE id = 1").first();
     if (ab && await env.DB.prepare("SELECT 1 FROM turno_cortes WHERE dia = ? AND turno = ?").bind(ab.dia, ab.turno).first()) ab = null;
-    const sugerido = ab ? ab.turno : turnoSugerido();
+    const sugerido = turnoEnCurso();
     const pendiente = await turnoPrevioSinCorte(env, diaDeTurno(sugerido), sugerido);
     return json({ ok: true, personas: filas.map(p => ({ clave: p.clave, nombre: p.nombre || p.clave, avatar_url: urlAvatar(p), tiene_pin: !!p.tiene_pin })), turnos: TURNOS, sugerido, abierto: ab || null, corte_previo_pendiente: pendiente });
   }
@@ -320,29 +330,31 @@ export async function turnoRuta(request, env, url, h) {
     await env.DB.prepare("UPDATE turno_personas SET fallas = 0, bloqueado_hasta = NULL, ultimo_acceso = ? WHERE clave = ?").bind(ahora.toISOString(), clave).run();
     // PIN guardado con el formato anterior: se vuelve a guardar con 100 000 iteraciones (misma sal, la sesión no cambia)
     if (pinViejo(p.pin_hash)) await env.DB.prepare("UPDATE turno_personas SET pin_hash = ? WHERE clave = ?").bind(await hashPin(pin, p.pin_sal), clave).run();
-    // Se puede salir sin entregar el corte, pero nadie más entra (ni a otro turno) hasta que se entregue
     const diaNuevo = diaDeTurno(turno, ahora);
-    if (faseTurno(diaNuevo, turno, ahora.getTime()) === "fuera") return json({ok:false,error:"Ese turno está fuera de su horario de acceso. Para un corte atrasado, pide apoyo a administración."},409);
+    const ventana=ventanaTurno(diaNuevo,turno), fase=faseTurno(diaNuevo,turno,ahora.getTime());
+    if (!ventana || fase==="fuera" || ahora.getTime()<ventana.inicio+30*60e3)
+      return json({ok:false,error:"Tu PIN es correcto. Selecciona el turno en horario. Los cortes atrasados se regularizan en administración."},409);
+    await liberarTurnoVencido(env,ahora.getTime());
+    // Durante la entrega, solo quien ya inició ese turno puede volver a entrar.
+    // No vuelve a crear el bloqueo ni interfiere con el turno siguiente.
+    if(fase==="entrega"){
+      const previo=await env.DB.prepare("SELECT 1 FROM turno_sesiones WHERE persona=? AND dia=? AND turno=? LIMIT 1").bind(clave,diaNuevo,turno).first();
+      if(!previo) return json({ok:false,error:"Ese turno terminó. Solo su encargado previo puede entregar el corte durante la tolerancia."},409);
+    }
     const ab = await env.DB.prepare("SELECT * FROM turno_abierto WHERE id = 1").first();
-    if (ab) {
+    if (ab && fase!=="entrega") {
       const cerrado = await env.DB.prepare("SELECT 1 FROM turno_cortes WHERE dia = ? AND turno = ?").bind(ab.dia, ab.turno).first();
       if (cerrado) await env.DB.prepare("DELETE FROM turno_abierto WHERE id = 1 AND persona=? AND dia=? AND turno=?").bind(ab.persona,ab.dia,ab.turno).run();
       else if (ab.persona !== clave || ab.dia !== diaNuevo || ab.turno !== turno) {
         const cual = `del turno de la ${String(ab.turno).toLowerCase()} del ${ab.dia.slice(8, 10)}/${ab.dia.slice(5, 7)}`;
         return json({ ok: false, error: ab.persona === clave
-          ? `Primero entrega el corte ${cual}: entra eligiendo ese turno.`
-          : `Falta el corte ${cual}, que abrió ${ab.persona}. ${ab.persona} debe entrar y entregarlo, o la administración puede liberarlo desde el panel.`, turno_abierto: { persona: ab.persona, dia: ab.dia, turno: ab.turno } }, 409);
+          ? `Ya tienes un turno en curso ${cual}. Selecciona el turno correcto o pide ayuda a administración.`
+          : `El turno en curso pertenece a ${ab.persona}. Si hay un relevo dentro del mismo turno, administración puede liberar el acceso.`, turno_abierto: { persona: ab.persona, dia: ab.dia, turno: ab.turno } }, 409);
       }
     }
     const corteExistente = await env.DB.prepare("SELECT 1 FROM turno_cortes WHERE dia = ? AND turno = ?").bind(diaNuevo, turno).first();
-    if (!corteExistente) {
-      const pendiente = await turnoPrevioSinCorte(env, diaNuevo, turno);
-      if (pendiente && !await excepcionCortePrevio(env,diaNuevo,turno,pendiente) && c.confirmar_turno_pendiente !== true) {
-        return json({ ok: false, requiere_confirmacion_anterior: true, turno_pendiente: pendiente,
-          error: "Hay movimientos del turno anterior sin un corte entregado. Revisa el turno seleccionado antes de entrar." }, 409);
-      }
-    }
-    if (!corteExistente) {
+    // El corte anterior nunca bloquea el PIN. Su omisión se muestra en /estado.
+    if (!corteExistente && fase!=="entrega") {
       const apertura=await env.DB.prepare("INSERT INTO turno_abierto (id, persona, dia, turno, desde) VALUES (1, ?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET desde=turno_abierto.desde WHERE turno_abierto.persona=excluded.persona AND turno_abierto.dia=excluded.dia AND turno_abierto.turno=excluded.turno")
         .bind(clave, diaNuevo, turno, ahora.toISOString()).run();
       if(!apertura.meta.changes) return json({ok:false,error:"Otro encargado abrió un turno. Actualiza y revisa el corte pendiente."},409);
@@ -742,14 +754,13 @@ export async function turnoRuta(request, env, url, h) {
 
   if (partes[0] === "corte" && request.method === "POST") {
     const corteExistente = await env.DB.prepare("SELECT 1 FROM turno_cortes WHERE dia = ? AND turno = ?").bind(s.dia, s.turno).first();
-    let anteriorAutorizado=null;
+    let anteriorAutorizado=null, anteriorPendiente=null;
     if (!corteExistente) {
       // Una sesión iniciada antes de sincronizar la hoja también debe comprobar
       // el turno anterior al cerrar. Nunca mezclar el efectivo de dos turnos.
-      const pendiente = await turnoPrevioSinCorte(env, s.dia, s.turno);
-      anteriorAutorizado=await excepcionCortePrevio(env,s.dia,s.turno,pendiente);
-      if (pendiente && !anteriorAutorizado) return json({ ok: false, turno_pendiente: pendiente,
-        error: "No puedes entregar este corte: el turno anterior tiene movimientos y no tiene corte. Pide a administración que lo revise antes de cerrar el actual." }, 409);
+      anteriorPendiente = await turnoPrevioSinCorte(env, s.dia, s.turno);
+      anteriorAutorizado=await excepcionCortePrevio(env,s.dia,s.turno,anteriorPendiente);
+      // Advertencia auditada, nunca una condición para guardar el corte actual.
       if (cierreAnticipado(s.turno, new Date(ahora)) && c.confirmar_cierre_anticipado !== true)
         return json({ ok: false, requiere_confirmacion_anticipada: true,
           error: "Estás intentando cerrar un turno antes de su horario de salida. Confirma que realmente corresponde a este turno." }, 409);
@@ -794,7 +805,7 @@ export async function turnoRuta(request, env, url, h) {
         sobre = excluded.sobre, cambio_sig = excluded.cambio_sig, retiros = excluded.retiros`)
         .bind(s.dia, s.turno, s.dia.slice(0, 7), s.persona, efectivo, tarjeta, texto(c.notas, 500) || null, ahora, ahora, sobre, cambioSig, JSON.stringify(retiros)),
       env.DB.prepare("INSERT INTO turno_cortes_hist (dia, turno, mes, persona, datos, creado) VALUES (?, ?, ?, ?, ?, ?)")
-        .bind(s.dia, s.turno, s.dia.slice(0, 7), s.persona, JSON.stringify({ efectivo, tarjeta, sobre, cambio_sig: cambioSig, retiros, notas: texto(c.notas, 500) || null, cierre_anticipado_confirmado: !corteExistente && cierreAnticipado(s.turno, new Date(ahora)), corte_anterior_autorizado: anteriorAutorizado }), ahora),
+        .bind(s.dia, s.turno, s.dia.slice(0, 7), s.persona, JSON.stringify({ efectivo, tarjeta, sobre, cambio_sig: cambioSig, retiros, notas: texto(c.notas, 500) || null, cierre_anticipado_confirmado: !corteExistente && cierreAnticipado(s.turno, new Date(ahora)), corte_anterior_autorizado: anteriorAutorizado, corte_anterior_pendiente: anteriorPendiente }), ahora),
       env.DB.prepare("DELETE FROM turno_abierto WHERE dia = ? AND turno = ?").bind(s.dia, s.turno),
       env.DB.prepare("UPDATE turno_sesiones SET fin=?,motivo='corte' WHERE dia=? AND turno=? AND fin IS NULL").bind(Date.now(),s.dia,s.turno)
     ]);
@@ -878,6 +889,7 @@ export async function turnoAdmin(request, env, url, partes) {
   await asegurarEsquemaTurno(env);
 
   if (partes.length === 1 && request.method === "GET") {
+    await liberarTurnoVencido(env);
     const ahora = new Date().toISOString();
     const personas = (await env.DB.prepare("SELECT clave, nombre, activo, avatar, avatar_base, foto_ver, prefs, colaborador, pin_hash IS NOT NULL AS tiene_pin, bloqueado_hasta, ultimo_acceso FROM turno_personas ORDER BY activo DESC, clave").all()).results
       .map(p => ({ clave: p.clave, nombre: p.nombre || p.clave, perfil: nombrePerfil(p), activo: !!p.activo, colaborador: p.colaborador || null, avatar: avatarValido(p.avatar), avatar_base: p.avatar_base || null, avatar_url: urlAvatar(p, true), foto_url: p.foto_ver ? urlAvatar({ ...p, avatar: "foto" }, true) : null, tiene_pin: !!p.tiene_pin, bloqueado: !!(p.bloqueado_hasta && p.bloqueado_hasta > ahora), ultimo_acceso: p.ultimo_acceso }));
@@ -898,10 +910,10 @@ export async function turnoAdmin(request, env, url, partes) {
     if (abierto && await env.DB.prepare("SELECT 1 FROM turno_cortes WHERE dia = ? AND turno = ?").bind(abierto.dia, abierto.turno).first()) abierto = null;
     await vencerSesiones(env);
     const historial_sesiones=(await env.DB.prepare("SELECT persona,dia,turno,desde,vence,fin,motivo FROM turno_sesiones ORDER BY desde DESC LIMIT 30").all()).results;
-    const referencia=abierto || {dia:diaDeTurno(turnoSugerido()),turno:turnoSugerido()};
+    const referencia=abierto || {dia:diaDeTurno(turnoEnCurso()),turno:turnoEnCurso()};
     const corte_previo_pendiente=await turnoPrevioSinCorte(env,referencia.dia,referencia.turno);
     const corte_previo_autorizado=await excepcionCortePrevio(env,referencia.dia,referencia.turno,corte_previo_pendiente);
-    return json({ ok: true, personas, cortes, abierto: abierto || null, avatares: Object.keys(AVATARES),historial_sesiones,corte_previo_pendiente,corte_previo_autorizado });
+    return json({ ok: true, personas, cortes, abierto: abierto || null, avatares: Object.keys(AVATARES),historial_sesiones,corte_previo_pendiente,corte_previo_autorizado,cortes_pendientes:await cortesPendientes(env) });
   }
 
   // Revocar el acceso personal sin liberar ni modificar la caja.
@@ -932,6 +944,7 @@ export async function turnoAdmin(request, env, url, partes) {
 
   // Turno activo (para el Inicio del panel): quién está, desde cuándo y con cuánto cambio empezó
   if (partes[1] === "activo" && request.method === "GET") {
+    await liberarTurnoVencido(env);
     const ab = await env.DB.prepare("SELECT a.persona, a.dia, a.turno, a.desde, p.nombre FROM turno_abierto a LEFT JOIN turno_personas p ON p.clave = a.persona WHERE a.id = 1").first();
     if (!ab || await env.DB.prepare("SELECT 1 FROM turno_cortes WHERE dia = ? AND turno = ?").bind(ab.dia, ab.turno).first()) return json({ ok: true, activo: null });
     const ini = await env.DB.prepare("SELECT cambio FROM turno_inicio WHERE dia = ? AND turno = ?").bind(ab.dia, ab.turno).first();
