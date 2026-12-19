@@ -85,7 +85,7 @@
     <div class="paso" id="paso-turno" hidden>
       <h2>¿Qué turno estás abriendo?</h2>
       <p class="muted" style="margin:0 0 10px">Comprueba el turno y la fecha antes de ingresar el PIN. Si vas a entregar el dinero del turno anterior, selecciona ese turno.</p>
-      <div class="turnos" id="turnos"></div>
+      <div class="turnos" id="turnos"></div><label for="dia-operativo">Fecha operativa</label><input type="date" id="dia-operativo" required>
     </div>
     <div class="paso" id="paso-pin" hidden>
       <h2>Tu PIN</h2>
@@ -157,7 +157,6 @@
     const generacion=sesionGeneracion;
     if(actor && datos!==undefined && ruta!=="entrar" && ruta!=="salir"){
       if(revisarHorario()) throw new Error("La sesión terminó. Los datos guardados siguen pendientes.");
-      if(E.fin_turno && horaSesion()>=E.fin_turno && ruta!=="corte") throw new Error("Terminó el horario. Solo puedes entregar el corte.");
       datos={...datos,contexto_turno:actor};
     }
     const op = datos === undefined ? {headers:{}} : { method: "POST", headers: { "Content-Type": "application/json", "X-Turno": "1" }, body: JSON.stringify(datos) };
@@ -220,12 +219,11 @@
   function revisarHorario(){
     if(!E || !E.vence_sesion) return false;
     const ahora=horaSesion();
-    if(ahora>=E.vence_sesion){bloquearLocal("Horario terminado. Entra con tu PIN.");return true;}
+    if(ahora>=E.vence_sesion){bloquearLocal("Sesión vencida por seguridad. Entra con tu PIN.");return true;}
     const aviso=$("#aviso-horario"), fase=ahora>=E.fin_turno?2:ahora>=E.fin_turno-15*60e3?1:0;
     aviso.hidden=!fase;
-    aviso.textContent=fase===2?"Terminó el turno. Solo puedes entregar el corte; la sesión se cerrará en "+Math.max(1,Math.ceil((E.vence_sesion-ahora)/60000))+" min.":fase===1?"Faltan "+Math.max(1,Math.ceil((E.fin_turno-ahora)/60000))+" min. Guarda tus pendientes y entrega el corte.":"";
-    if(fase>avisoHorario){avisoHorario=fase;toast(aviso.textContent,true);}
-    if(fase===2 && seccion!=="corte" && !sucio && !$("#dlg").open && !sec().querySelector("dialog[open]") && !/INPUT|TEXTAREA|SELECT/.test(document.activeElement?.tagName||""))ir("corte");
+    aviso.textContent=fase===2?"Horario nominal terminado. Puedes seguir registrando movimientos y entregar tu corte cuando termines.":fase===1?"Se acerca el fin del horario nominal.":"";
+    if(fase>avisoHorario){avisoHorario=fase;toast(aviso.textContent,false);}
     return false;
   }
   async function comprobarSesion(){
@@ -260,6 +258,7 @@
     try {
       const j = await api("personas");
       turnoElegido = j.sugerido;
+      sugerirFecha();
       const ab = j.abierto, aviso = $("#aviso-abierto");
       const previo = j.corte_previo_pendiente;
       aviso.hidden = !(ab || previo);
@@ -279,10 +278,17 @@
   $("#turnos").addEventListener("click", e => {
     const b = e.target.closest(".chip"); if (!b) return;
     turnoElegido = b.dataset.turno;
+    sugerirFecha();
     document.querySelectorAll("#turnos .chip").forEach(x => x.setAttribute("aria-pressed", x === b));
   });
   $("#teclado").innerHTML = [1,2,3,4,5,6,7,8,9].map(n => `<button type="button" data-k="${n}">${n}</button>`).join("") + `<button type="button" class="sec" data-k="x">Borrar todo</button><button type="button" data-k="0">0</button><button type="button" class="sec" data-k="b" aria-label="Borrar">⌫</button>`;
   function pintarPin() { document.querySelectorAll("#puntos i").forEach((i, n) => i.classList.toggle("on", n < pin.length)); }
+  function sugerirFecha(){
+    const p=Object.fromEntries(new Intl.DateTimeFormat("en-CA",{timeZone:"America/Mexico_City",year:"numeric",month:"2-digit",day:"2-digit",hour:"2-digit",hourCycle:"h23"}).formatToParts(new Date()).map(x=>[x.type,x.value]));
+    const d=new Date(p.year+"-"+p.month+"-"+p.day+"T12:00:00Z");
+    if(turnoElegido==="NOCHE" && Number(p.hour)<12)d.setUTCDate(d.getUTCDate()-1);
+    $("#dia-operativo").value=d.toISOString().slice(0,10);
+  }
   let entrando = false;
   async function teclear(k) {
     if (entrando || !elegido) return;
@@ -291,7 +297,7 @@
     if (pin.length === 4) {
       entrando = true;
       try {
-        const ingreso = { clave:elegido, pin, turno:turnoElegido };
+        const ingreso = { clave:elegido, pin, turno:turnoElegido, dia:$("#dia-operativo").value };
         await api("entrar", ingreso, { cola:false });
         guardarLS("turno:requiere-pin",null);
         pedirInicio = true;
@@ -356,7 +362,7 @@
       }
       E = nuevo;
       if(Number.isFinite(E.servidor_ahora)) desfaseSesion=E.servidor_ahora-Date.now();
-      if(revisarHorario()) throw new Error("Horario terminado.");
+      if(revisarHorario()) throw new Error("Sesión vencida.");
       sinRed = false;
       guardarLS("turno:estado", null);
       setTimeout(revisarVersion, 0);
