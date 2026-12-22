@@ -42,7 +42,7 @@ async function crearSesion(env, persona, turno, dia) {
   const datos = b64u(JSON.stringify({ p: persona.clave, t: turno, d: dia, s: persona.pin_sal.slice(0, 8), g: persona.ses_gen || 0, e: vence, id }));
   // Un turno operativo no bloquea otro. Evitar simultaneidad de dos encargados en el mismo corte.
   const apertura=await env.DB.prepare("INSERT INTO turno_sesiones(id,persona,dia,turno,desde,vence) SELECT ?,?,?,?,?,? WHERE NOT EXISTS(SELECT 1 FROM turno_sesiones WHERE dia=? AND turno=? AND persona<>? AND fin IS NULL AND vence>?)").bind(id,persona.clave,dia,turno,ahora,vence,dia,turno,persona.clave,ahora).run();
-  if(!apertura.meta?.changes) return null;
+  if(!(apertura.meta?.changes ?? apertura.changes)) return null;
   return datos + "." + await firmar(env, datos);
 }
 function leerCookie(cab, nombre) {
