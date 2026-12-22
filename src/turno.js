@@ -241,8 +241,8 @@ async function estado(env, s) {
     corte.cambios_despues = [...gastos, ...extras].filter(x => x.creado > corte.actualizado).length;
   }
   // El aviso es operativo: indica turno y fecha pendientes, nunca importes esperados.
-  const previo = corte ? null : await turnoPrevioSinCorte(env, s.dia, s.turno);
-  const corte_previo_autorizado=await excepcionCortePrevio(env,s.dia,s.turno,previo);
+  const previo = corte ? null : await turnoPrevioSinCorte(env, s.dia, s.turno).catch(e=>{console.error("Consulta corte previo:",e.message);return null;});
+  const corte_previo_autorizado=await excepcionCortePrevio(env,s.dia,s.turno,previo).catch(()=>null);
   // Compatibilidad con tablet anterior: el aviso antiguo bloqueaba el envío.
   const corte_previo_pendiente=null;
   const corte_previo_aviso=previo;
@@ -858,9 +858,10 @@ export async function turnoAdmin(request, env, url, partes) {
     const ahora = new Date().toISOString();
     const personas = (await env.DB.prepare("SELECT clave, nombre, activo, avatar, avatar_base, foto_ver, prefs, colaborador, pin_hash IS NOT NULL AS tiene_pin, bloqueado_hasta, ultimo_acceso FROM turno_personas ORDER BY activo DESC, clave").all()).results
       .map(p => ({ clave: p.clave, nombre: p.nombre || p.clave, perfil: nombrePerfil(p), activo: !!p.activo, colaborador: p.colaborador || null, avatar: avatarValido(p.avatar), avatar_base: p.avatar_base || null, avatar_url: urlAvatar(p, true), foto_url: p.foto_ver ? urlAvatar({ ...p, avatar: "foto" }, true) : null, tiene_pin: !!p.tiene_pin, bloqueado: !!(p.bloqueado_hasta && p.bloqueado_hasta > ahora), ultimo_acceso: p.ultimo_acceso }));
-    // Últimos cortes entregados con su comparación
+    // Consultas contables opcionales: jamás impedir la gestión de usuarios/PIN.
+    let cortes = [], cortes_error=false;
+    try {
     const conteos = (await env.DB.prepare("SELECT * FROM turno_cortes WHERE COALESCE(admin, 0) = 0 ORDER BY dia DESC, actualizado DESC LIMIT 12").all()).results;
-    let cortes = [];
     if (conteos.length) {
       const dias = [...new Set(conteos.map(x => x.dia))];
       const q = dias.map(() => "?").join(",");
@@ -871,14 +872,15 @@ export async function turnoAdmin(request, env, url, partes) {
       const claves = new Set(conteos.map(x => x.dia + "|" + x.turno));
       cortes = unirConteos(calcularCortes(movs, gastos, extras, inicios), conteos).filter(c => claves.has(c.dia + "|" + c.turno));
     }
+    } catch(e) { cortes_error=true; console.error("Resumen de cortes:",e.message); }
     let abierto = await env.DB.prepare("SELECT persona, dia, turno, desde FROM turno_abierto WHERE id = 1").first();
     if (abierto && await env.DB.prepare("SELECT 1 FROM turno_cortes WHERE dia = ? AND turno = ?").bind(abierto.dia, abierto.turno).first()) abierto = null;
     await vencerSesiones(env);
     const historial_sesiones=(await env.DB.prepare("SELECT persona,dia,turno,desde,vence,fin,motivo FROM turno_sesiones ORDER BY desde DESC LIMIT 30").all()).results;
     const referencia=abierto || {dia:diaDeTurno(turnoEnCurso()),turno:turnoEnCurso()};
-    const corte_previo_pendiente=await turnoPrevioSinCorte(env,referencia.dia,referencia.turno);
-    const corte_previo_autorizado=await excepcionCortePrevio(env,referencia.dia,referencia.turno,corte_previo_pendiente);
-    return json({ ok: true, personas, cortes, abierto: abierto || null, avatares: Object.keys(AVATARES),historial_sesiones,corte_previo_pendiente,corte_previo_autorizado,cortes_pendientes:await cortesPendientes(env).catch(()=>null) });
+    const corte_previo_pendiente=await turnoPrevioSinCorte(env,referencia.dia,referencia.turno).catch(()=>null);
+    const corte_previo_autorizado=await excepcionCortePrevio(env,referencia.dia,referencia.turno,corte_previo_pendiente).catch(()=>null);
+    return json({ ok: true, personas, cortes, cortes_error, abierto: abierto || null, avatares: Object.keys(AVATARES),historial_sesiones,corte_previo_pendiente,corte_previo_autorizado,cortes_pendientes:await cortesPendientes(env).catch(e=>{console.error("Cortes pendientes:",e.message);return null;}) });
   }
 
   // Revocar el acceso personal sin liberar ni modificar la caja.
@@ -910,7 +912,7 @@ export async function turnoAdmin(request, env, url, partes) {
   // Turno activo (para el Inicio del panel): quién está, desde cuándo y con cuánto cambio empezó
   if (partes[1] === "activo" && request.method === "GET") {
     await liberarTurnoVencido(env);
-    const ab = await env.DB.prepare("SELECT a.persona, a.dia, a.turno, a.desde, p.nombre FROM turno_abierto a LEFT JOIN turno_personas p ON p.clave = a.persona WHERE a.id = 1").first();
+    const ab = await env.DB.prepare("SELECT a.persona, a.dia, a.turno, a.desde, p.nombre FROM turno_abierto a LEFT JOIN turno_personas p ON p.clave = a.persona WHERE a.id = 1 AND EXISTS(SELECT 1 FROM turno_sesiones ts WHERE ts.persona=a.persona AND ts.dia=a.dia AND ts.turno=a.turno AND ts.fin IS NULL AND ts.vence>?)").bind(Date.now()).first();
     if (!ab || await env.DB.prepare("SELECT 1 FROM turno_cortes WHERE dia = ? AND turno = ?").bind(ab.dia, ab.turno).first()) return json({ ok: true, activo: null });
     const ini = await env.DB.prepare("SELECT cambio FROM turno_inicio WHERE dia = ? AND turno = ?").bind(ab.dia, ab.turno).first();
     return json({ ok: true, activo: { ...ab, nombre: ab.nombre || ab.persona, cambio_inicial: ini ? ini.cambio : null } });
