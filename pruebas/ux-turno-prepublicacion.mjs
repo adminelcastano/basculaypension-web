@@ -33,7 +33,7 @@ const servidor=createServer((req,res)=>{
   }
   if(ruta==="/turno/api/estado")return respuesta(res,401,{ok:false,error:"Sesión sintética terminada",sesion:false});
   if(ruta==="/turno/api/personas")return respuesta(res,200,{
-    ok:true,sugerido:"MAÑANA",abierto:null,corte_previo_pendiente:{dia:"2026-11-04",turno:"NOCHE"},turnos:["MAÑANA","TARDE","NOCHE"],
+    ok:true,sugerido:"MAÑANA",dias_sugeridos:{"MAÑANA":"2026-11-05","TARDE":"2026-11-05","NOCHE":"2026-11-04"},abierto:null,corte_previo_pendiente:{dia:"2026-11-04",turno:"NOCHE"},turnos:["MAÑANA","TARDE","NOCHE"],
     personas:[{clave:"ENSAYO",nombre:"Encargado ficticio",tiene_pin:true,avatar_url:null}]
   });
   if(ruta==="/turno/api/entrar"){
