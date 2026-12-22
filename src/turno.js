@@ -32,7 +32,7 @@ import { asegurarEsquemaCaja, mesActual, TURNOS, unirConteos, calcularCortes, CO
 
 
 const PERSONAS_INICIALES = ["JDOM", "JESC", "JOESC", "JURB", "ERI"];
-const SESION_HORAS = 14;
+const SESION_HORAS = 24; // vigencia de autenticación independiente del turno; PIN renovable a cualquier hora
 const MAX_FALLAS = 5, BLOQUEO_MIN = 15;
 // Fotos de la tablet: máximo 1.5 MB; pasan a Drive y viven lo mismo que su registro
 const FOTO_MAX = 1_500_000;
@@ -304,8 +304,8 @@ export async function turnoRuta(request, env, url, h) {
     let ab = await env.DB.prepare("SELECT persona, dia, turno FROM turno_abierto WHERE id = 1").first();
     if (ab && await env.DB.prepare("SELECT 1 FROM turno_cortes WHERE dia = ? AND turno = ?").bind(ab.dia, ab.turno).first()) ab = null;
     const sugerido = turnoEnCurso();
-    const pendiente = await turnoPrevioSinCorte(env, diaDeTurno(sugerido), sugerido);
-    return json({ ok: true, personas: filas.map(p => ({ clave: p.clave, nombre: p.nombre || p.clave, avatar_url: urlAvatar(p), tiene_pin: !!p.tiene_pin })), turnos: TURNOS, sugerido, abierto: ab || null, corte_previo_pendiente: pendiente });
+    const pendiente = await turnoPrevioSinCorte(env, diaDeTurno(sugerido), sugerido).catch(()=>null);
+    return json({ ok: true, personas: filas.map(p => ({ clave: p.clave, nombre: p.nombre || p.clave, avatar_url: urlAvatar(p), tiene_pin: !!p.tiene_pin })), turnos: TURNOS, sugerido, dias_sugeridos: Object.fromEntries(TURNOS.map(t=>[t,diaDeTurno(t)])), abierto: ab || null, corte_previo_pendiente: pendiente });
   }
 
   if (partes[0] === "entrar" && request.method === "POST") {
@@ -330,40 +330,16 @@ export async function turnoRuta(request, env, url, h) {
     await env.DB.prepare("UPDATE turno_personas SET fallas = 0, bloqueado_hasta = NULL, ultimo_acceso = ? WHERE clave = ?").bind(ahora.toISOString(), clave).run();
     // PIN guardado con el formato anterior: se vuelve a guardar con 100 000 iteraciones (misma sal, la sesión no cambia)
     if (pinViejo(p.pin_hash)) await env.DB.prepare("UPDATE turno_personas SET pin_hash = ? WHERE clave = ?").bind(await hashPin(pin, p.pin_sal), clave).run();
-    const diaNuevo = diaDeTurno(turno, ahora);
-    const ventana=ventanaTurno(diaNuevo,turno), fase=faseTurno(diaNuevo,turno,ahora.getTime());
-    if (!ventana || fase==="fuera" || ahora.getTime()<ventana.inicio+30*60e3)
-      return json({ok:false,error:"Tu PIN es correcto. Selecciona el turno en horario. Los cortes atrasados se regularizan en administración."},409);
-    await liberarTurnoVencido(env,ahora.getTime());
-    // Durante la entrega, solo quien ya inició ese turno puede volver a entrar.
-    // No vuelve a crear el bloqueo ni interfiere con el turno siguiente.
-    if(fase==="entrega"){
-      const previo=await env.DB.prepare("SELECT 1 FROM turno_sesiones WHERE persona=? AND dia=? AND turno=? LIMIT 1").bind(clave,diaNuevo,turno).first();
-      if(!previo) return json({ok:false,error:"Ese turno terminó. Solo su encargado previo puede entregar el corte durante la tolerancia."},409);
-    }
-    const ab = await env.DB.prepare("SELECT * FROM turno_abierto WHERE id = 1").first();
-    if (ab && fase!=="entrega") {
-      const cerrado = await env.DB.prepare("SELECT 1 FROM turno_cortes WHERE dia = ? AND turno = ?").bind(ab.dia, ab.turno).first();
-      if (cerrado) await env.DB.prepare("DELETE FROM turno_abierto WHERE id = 1 AND persona=? AND dia=? AND turno=?").bind(ab.persona,ab.dia,ab.turno).run();
-      else if (ab.persona !== clave || ab.dia !== diaNuevo || ab.turno !== turno) {
-        const cual = `del turno de la ${String(ab.turno).toLowerCase()} del ${ab.dia.slice(8, 10)}/${ab.dia.slice(5, 7)}`;
-        return json({ ok: false, error: ab.persona === clave
-          ? `Ya tienes un turno en curso ${cual}. Selecciona el turno correcto o pide ayuda a administración.`
-          : `El turno en curso pertenece a ${ab.persona}. Si hay un relevo dentro del mismo turno, administración puede liberar el acceso.`, turno_abierto: { persona: ab.persona, dia: ab.dia, turno: ab.turno } }, 409);
-      }
-    }
-    const corteExistente = await env.DB.prepare("SELECT 1 FROM turno_cortes WHERE dia = ? AND turno = ?").bind(diaNuevo, turno).first();
-    // El corte anterior nunca bloquea el PIN. Su omisión se muestra en /estado.
-    if (!corteExistente && fase!=="entrega") {
-      const apertura=await env.DB.prepare("INSERT INTO turno_abierto (id, persona, dia, turno, desde) VALUES (1, ?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET desde=turno_abierto.desde WHERE turno_abierto.persona=excluded.persona AND turno_abierto.dia=excluded.dia AND turno_abierto.turno=excluded.turno")
-        .bind(clave, diaNuevo, turno, ahora.toISOString()).run();
-      if(!apertura.meta.changes) return json({ok:false,error:"Otro encargado abrió un turno. Actualiza y revisa el corte pendiente."},409);
-    }
+    const diaNuevo = c.dia == null ? diaDeTurno(turno, ahora) : String(c.dia);
+    if (!ventanaTurno(diaNuevo,turno) || diaNuevo>local(ahora).dia)
+      return json({ok:false,error:"Elige una fecha operativa válida, no futura."},422);
     const anteriorSesion=await sesionActual(request,env);
-    const ses = await crearSesion(env, p, turno, diaNuevo);
-    if(!ses) return json({ok:false,error:"Terminó el horario de acceso. Pide apoyo a administración."},409);
+    const ses = await crearSesion(env,p,turno,diaNuevo);
+    if(!ses) return json({ok:false,error:"Otro encargado tiene abierta una sesión del mismo día y turno. Debe salir o administración puede cerrar su sesión."},409);
+    // Puntero histórico de compatibilidad para Inicio del panel, no autorización.
+    await env.DB.prepare("INSERT INTO turno_abierto(id,persona,dia,turno,desde) VALUES(1,?,?,?,?) ON CONFLICT(id) DO UPDATE SET persona=excluded.persona,dia=excluded.dia,turno=excluded.turno,desde=excluded.desde").bind(clave,diaNuevo,turno,ahora.toISOString()).run();
     if(anteriorSesion) await cierreSesionSQL(env,anteriorSesion.sid,"nuevo_acceso").run();
-    return json({ ok: true }, 200, { "Set-Cookie": cookie(ses, Math.max(1,Math.ceil((ventanaTurno(diaNuevo,turno).vence-Date.now())/1000))) });
+    return json({ok:true},200,{"Set-Cookie":cookie(ses,SESION_HORAS*3600)});
   }
 
   // Notificaciones push de la tablet: son del aparato, no de la persona (sirven aunque nadie haya entrado)
@@ -431,13 +407,6 @@ export async function turnoRuta(request, env, url, h) {
       return new Response(previo, { headers: { "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store" } });
     }
   }
-  const fase=faseTurno(s.dia,s.turno,Date.now());
-  if(fase==="fuera") {
-    await cierreSesionSQL(env,s.sid,"horario").run();
-    return json({ok:false,error:"Terminó tu sesión. Vuelve a entrar con tu PIN.",sesion:false},401,{"Set-Cookie":cookie("",0)});
-  }
-  if(request.method==="POST" && fase!=="normal" && partes[0]!=="corte")
-    return json({ok:false,error:"Terminó tu horario. Solo puedes entregar el corte; los envíos pendientes deben revisarse."},409);
   const recordar = async r => { if (llaveUid && r.status < 300) await env.FILES.put(llaveUid, await r.clone().text(), { expirationTtl: 3 * 86400 }); return r; };
   const sinCorte = async () => !(await env.DB.prepare("SELECT 1 FROM turno_cortes WHERE dia = ? AND turno = ?").bind(s.dia, s.turno).first());
   const errFoto = () => json({ ok: false, error: "La foto no es válida. Tómala otra vez.", errores: { foto: "Foto inválida." } }, 422);
@@ -758,12 +727,8 @@ export async function turnoRuta(request, env, url, h) {
     if (!corteExistente) {
       // Una sesión iniciada antes de sincronizar la hoja también debe comprobar
       // el turno anterior al cerrar. Nunca mezclar el efectivo de dos turnos.
-      anteriorPendiente = await turnoPrevioSinCorte(env, s.dia, s.turno);
-      anteriorAutorizado=await excepcionCortePrevio(env,s.dia,s.turno,anteriorPendiente);
-      // Advertencia auditada, nunca una condición para guardar el corte actual.
-      if (cierreAnticipado(s.turno, new Date(ahora)) && c.confirmar_cierre_anticipado !== true)
-        return json({ ok: false, requiere_confirmacion_anticipada: true,
-          error: "Estás intentando cerrar un turno antes de su horario de salida. Confirma que realmente corresponde a este turno." }, 409);
+      anteriorPendiente = await turnoPrevioSinCorte(env, s.dia, s.turno).catch(()=>null);
+      anteriorAutorizado=await excepcionCortePrevio(env,s.dia,s.turno,anteriorPendiente).catch(()=>null);
     }
     const efectivo = numero(c.efectivo), tarjeta = c.tarjeta === "" || c.tarjeta == null ? null : numero(c.tarjeta);
     const opcional = v => v === "" || v == null ? 0 : numero(v);
@@ -805,7 +770,7 @@ export async function turnoRuta(request, env, url, h) {
         sobre = excluded.sobre, cambio_sig = excluded.cambio_sig, retiros = excluded.retiros`)
         .bind(s.dia, s.turno, s.dia.slice(0, 7), s.persona, efectivo, tarjeta, texto(c.notas, 500) || null, ahora, ahora, sobre, cambioSig, JSON.stringify(retiros)),
       env.DB.prepare("INSERT INTO turno_cortes_hist (dia, turno, mes, persona, datos, creado) VALUES (?, ?, ?, ?, ?, ?)")
-        .bind(s.dia, s.turno, s.dia.slice(0, 7), s.persona, JSON.stringify({ efectivo, tarjeta, sobre, cambio_sig: cambioSig, retiros, notas: texto(c.notas, 500) || null, cierre_anticipado_confirmado: !corteExistente && cierreAnticipado(s.turno, new Date(ahora)), corte_anterior_autorizado: anteriorAutorizado, corte_anterior_pendiente: anteriorPendiente }), ahora),
+        .bind(s.dia, s.turno, s.dia.slice(0, 7), s.persona, JSON.stringify({ efectivo, tarjeta, sobre, cambio_sig: cambioSig, retiros, notas: texto(c.notas, 500) || null, cierre_anticipado_confirmado: c.confirmar_cierre_anticipado === true, corte_anterior_autorizado: anteriorAutorizado, corte_anterior_pendiente: anteriorPendiente }), ahora),
       env.DB.prepare("DELETE FROM turno_abierto WHERE dia = ? AND turno = ?").bind(s.dia, s.turno),
       env.DB.prepare("UPDATE turno_sesiones SET fin=?,motivo='corte' WHERE dia=? AND turno=? AND fin IS NULL").bind(Date.now(),s.dia,s.turno)
     ]);
@@ -913,7 +878,7 @@ export async function turnoAdmin(request, env, url, partes) {
     const referencia=abierto || {dia:diaDeTurno(turnoEnCurso()),turno:turnoEnCurso()};
     const corte_previo_pendiente=await turnoPrevioSinCorte(env,referencia.dia,referencia.turno);
     const corte_previo_autorizado=await excepcionCortePrevio(env,referencia.dia,referencia.turno,corte_previo_pendiente);
-    return json({ ok: true, personas, cortes, abierto: abierto || null, avatares: Object.keys(AVATARES),historial_sesiones,corte_previo_pendiente,corte_previo_autorizado,cortes_pendientes:await cortesPendientes(env) });
+    return json({ ok: true, personas, cortes, abierto: abierto || null, avatares: Object.keys(AVATARES),historial_sesiones,corte_previo_pendiente,corte_previo_autorizado,cortes_pendientes:await cortesPendientes(env).catch(()=>null) });
   }
 
   // Revocar el acceso personal sin liberar ni modificar la caja.
