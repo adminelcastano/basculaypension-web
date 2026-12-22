@@ -1,4 +1,4 @@
-import { ventanaTurno, faseTurno } from "./turno-tiempo.js";
+import { ventanaTurno } from "./turno-tiempo.js";
 
 // Registro independiente de caja. No contiene PIN, cookies ni importes.
 export async function asegurarRegistroSesiones(env) {
@@ -9,14 +9,14 @@ export async function asegurarRegistroSesiones(env) {
 }
 export async function vencerSesiones(env, ahora=Date.now()) {
   await asegurarRegistroSesiones(env);
-  await env.DB.prepare("UPDATE turno_sesiones SET fin=vence, motivo='horario' WHERE fin IS NULL AND vence<=?").bind(ahora).run();
+  await env.DB.prepare("UPDATE turno_sesiones SET fin=vence, motivo='seguridad' WHERE fin IS NULL AND vence<=?").bind(ahora).run();
 }
 export function cierreSesionSQL(env, id, motivo, ahora=Date.now()) {
-  return env.DB.prepare("UPDATE turno_sesiones SET fin=CASE WHEN vence<=? THEN vence ELSE ? END, motivo=CASE WHEN vence<=? THEN 'horario' ELSE ? END WHERE id=? AND fin IS NULL")
+  return env.DB.prepare("UPDATE turno_sesiones SET fin=CASE WHEN vence<=? THEN vence ELSE ? END, motivo=CASE WHEN vence<=? THEN 'seguridad' ELSE ? END WHERE id=? AND fin IS NULL")
     .bind(ahora,ahora,ahora,motivo,id);
 }
 export function cierrePersonaSQL(env, persona, motivo, ahora=Date.now()) {
-  return env.DB.prepare("UPDATE turno_sesiones SET fin=CASE WHEN vence<=? THEN vence ELSE ? END, motivo=CASE WHEN vence<=? THEN 'horario' ELSE ? END WHERE persona=? AND fin IS NULL")
+  return env.DB.prepare("UPDATE turno_sesiones SET fin=CASE WHEN vence<=? THEN vence ELSE ? END, motivo=CASE WHEN vence<=? THEN 'seguridad' ELSE ? END WHERE persona=? AND fin IS NULL")
     .bind(ahora,ahora,ahora,motivo,persona);
 }
 
@@ -37,10 +37,12 @@ async function firmar(env, datos) {
 async function crearSesion(env, persona, turno, dia) {
   // La sal del PIN va en la sesión: si se cambia el PIN, las sesiones abiertas dejan de valer
   const ahora=Date.now(), v=ventanaTurno(dia,turno);
-  if(!v || faseTurno(dia,turno,ahora)==="fuera") return null;
-  const id=crypto.randomUUID(), vence=Math.min(v.vence,ahora+SESION_HORAS*3600e3);
+  if(!v || !TURNOS.includes(turno)) return null;
+  const id=crypto.randomUUID(), vence=ahora+SESION_HORAS*3600e3;
   const datos = b64u(JSON.stringify({ p: persona.clave, t: turno, d: dia, s: persona.pin_sal.slice(0, 8), g: persona.ses_gen || 0, e: vence, id }));
-  await env.DB.prepare("INSERT INTO turno_sesiones(id,persona,dia,turno,desde,vence) VALUES(?,?,?,?,?,?)").bind(id,persona.clave,dia,turno,ahora,vence).run();
+  // Un turno operativo no bloquea otro. Evitar simultaneidad de dos encargados en el mismo corte.
+  const apertura=await env.DB.prepare("INSERT INTO turno_sesiones(id,persona,dia,turno,desde,vence) SELECT ?,?,?,?,?,? WHERE NOT EXISTS(SELECT 1 FROM turno_sesiones WHERE dia=? AND turno=? AND persona<>? AND fin IS NULL AND vence>?)").bind(id,persona.clave,dia,turno,ahora,vence,dia,turno,persona.clave,ahora).run();
+  if(!apertura.meta?.changes) return null;
   return datos + "." + await firmar(env, datos);
 }
 function leerCookie(cab, nombre) {
@@ -55,8 +57,8 @@ async function sesionActual(request, env) {
   const ahora=Date.now(), v=ventanaTurno(s.d,s.t);
   // Las cookies del formato anterior necesitan un nuevo PIN una sola vez.
   if (!s.id || !s.e || !v || !TURNOS.includes(s.t)) return null;
-  if (s.e<=ahora || faseTurno(s.d,s.t,ahora)==="fuera") {
-    if(s.e<=ahora || v.vence<=ahora) await cierreSesionSQL(env,s.id,"horario",ahora).run();
+  if (s.e<=ahora) {
+    await cierreSesionSQL(env,s.id,"seguridad",ahora).run();
     return null;
   }
   const registro=await env.DB.prepare("SELECT persona,dia,turno,vence,fin FROM turno_sesiones WHERE id=?").bind(s.id).first();
