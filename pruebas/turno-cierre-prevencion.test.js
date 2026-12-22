@@ -83,12 +83,12 @@ test("Servidor comprueba la falta también al cerrar, conserva PIN y no revela e
   const worker=readFileSync(new URL("../src/turno.js",import.meta.url),"utf8");
   const html=readFileSync(new URL("../src/turno.html",import.meta.url),"utf8");
   const bloque=worker.slice(worker.indexOf('if (partes[0] === "corte" && request.method === "POST")'));
-  assert.match(worker,/liberarTurnoVencido\(env,ahora.getTime\(\)\)/);
+  assert.doesNotMatch(worker,/liberarTurnoVencido\(env,ahora.getTime\(\)\)/);
   assert.doesNotMatch(worker,/requiere_confirmacion_anterior: true/);
   assert.match(bloque,/turnoPrevioSinCorte\(env, s.dia, s.turno\)/);
   assert.doesNotMatch(bloque,/No puedes entregar este corte/);
   assert.match(bloque,/corte_anterior_pendiente: anteriorPendiente/);
-  assert.match(bloque,/requiere_confirmacion_anticipada: true/);
+  assert.doesNotMatch(bloque,/requiere_confirmacion_anticipada: true/);
   assert.match(bloque,/confirmar_cierre_anticipado/);
   assert.match(worker,/pinCorrecto\(pin, p.pin_sal, p.pin_hash\)/);
   assert.match(html,/¿Qué turno estás abriendo\?/);

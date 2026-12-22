@@ -6,22 +6,9 @@ export async function asegurarContinuidad(env) {
     detectado TEXT NOT NULL, motivo TEXT NOT NULL, PRIMARY KEY(dia,turno,persona,desde)
   )`).run();
 }
-// Liberar al fin del horario ordinario, sin revocar la ventana de entrega de 15 min.
-// La condición exacta protege un turno nuevo abierto concurrentemente.
+// El horario no cierra turnos ni modifica sesiones; el registro histórico se conserva.
 export async function liberarTurnoVencido(env, ahora=Date.now()) {
-  const ab=await env.DB.prepare("SELECT persona,dia,turno,desde FROM turno_abierto WHERE id=1").first();
-  if(!ab)return false;
-  const v=ventanaTurno(ab.dia,ab.turno);
-  if(!v || ahora<v.fin)return false;
-  const args=[ab.persona,ab.dia,ab.turno,ab.desde];
-  const exacto="id=1 AND persona=? AND dia=? AND turno=? AND desde=?";
-  const r=await env.DB.batch([
-    env.DB.prepare(`INSERT OR IGNORE INTO turno_cierre_incidencias(dia,turno,persona,desde,detectado,motivo)
-      SELECT dia,turno,persona,desde,?,'fin_horario_sin_corte' FROM turno_abierto WHERE ${exacto}
-      AND NOT EXISTS(SELECT 1 FROM turno_cortes c WHERE c.dia=turno_abierto.dia AND c.turno=turno_abierto.turno)`).bind(new Date(ahora).toISOString(),...args),
-    env.DB.prepare(`DELETE FROM turno_abierto WHERE ${exacto}`).bind(...args)
-  ]);
-  return (r[1]?.meta?.changes||0)>0;
+  return false;
 }
 export async function cortesPendientes(env, ahora=Date.now()) {
   const desde=sumaDias(local(new Date(ahora)).dia,-400);
@@ -29,9 +16,15 @@ export async function cortesPendientes(env, ahora=Date.now()) {
     ["caja_mov",""],["turno_inicio",""],["caja_gastos","AND COALESCE(origen,'caja')='caja'"],
     ["caja_extra",""],["caja_admin_movs","AND anulado=0"],["turno_cierre_incidencias",""]
   ];
-  const sql=fuentes.map(([tabla,extra])=>`SELECT dia,turno FROM ${tabla} WHERE dia>=? AND turno IN ('MAÑANA','TARDE','NOCHE') ${extra}`).join(" UNION ");
-  const r=await env.DB.prepare(`SELECT p.dia,p.turno FROM (${sql}) p WHERE NOT EXISTS(SELECT 1 FROM turno_cortes c WHERE c.dia=p.dia AND c.turno=p.turno)
-    ORDER BY p.dia DESC, CASE p.turno WHEN 'NOCHE' THEN 3 WHEN 'TARDE' THEN 2 ELSE 1 END DESC`).bind(...fuentes.map(()=>desde)).all();
+  // D1 limita los términos UNION. Consultas independientes, sin alterar registros.
+  const resultados=await Promise.all(fuentes.map(([tabla,extra])=>env.DB.prepare(
+    `SELECT DISTINCT p.dia,p.turno FROM ${tabla} p WHERE p.dia>=? AND p.turno IN ('MAÑANA','TARDE','NOCHE') ${extra}
+    AND NOT EXISTS(SELECT 1 FROM turno_cortes c WHERE c.dia=p.dia AND c.turno=p.turno)`
+  ).bind(desde).all()));
+  const unicos=new Map();
+  for(const r of resultados) for(const p of r.results) unicos.set(p.dia+"|"+p.turno,p);
+  const ordenTurnos=["MAÑANA","TARDE","NOCHE"];
+  const r={results:[...unicos.values()].sort((a,b)=>b.dia.localeCompare(a.dia)||ordenTurnos.indexOf(b.turno)-ordenTurnos.indexOf(a.turno))};
   const fecha=new Date(ahora), turno=turnoEnCurso(fecha), dia=diaDeTurno(turno,fecha), orden=["MAÑANA","TARDE","NOCHE"];
   return r.results.filter(x=>x.dia<dia || x.dia===dia && orden.indexOf(x.turno)<orden.indexOf(turno));
 }

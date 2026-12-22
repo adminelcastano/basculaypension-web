@@ -86,6 +86,7 @@
       <h2>¿Qué turno estás abriendo?</h2>
       <p class="muted" style="margin:0 0 10px">Comprueba el turno y la fecha antes de ingresar el PIN. Si vas a entregar el dinero del turno anterior, selecciona ese turno.</p>
       <div class="turnos" id="turnos"></div>
+      <label for="dia-operativo" style="display:block;margin-top:12px">Fecha del turno</label><input type="date" id="dia-operativo" required style="width:100%;margin-top:6px">
     </div>
     <div class="paso" id="paso-pin" hidden>
       <h2>Tu PIN</h2>
@@ -157,7 +158,6 @@
     const generacion=sesionGeneracion;
     if(actor && datos!==undefined && ruta!=="entrar" && ruta!=="salir"){
       if(revisarHorario()) throw new Error("La sesión terminó. Los datos guardados siguen pendientes.");
-      if(E.fin_turno && horaSesion()>=E.fin_turno && ruta!=="corte") throw new Error("Terminó el horario. Solo puedes entregar el corte.");
       datos={...datos,contexto_turno:actor};
     }
     const op = datos === undefined ? {headers:{}} : { method: "POST", headers: { "Content-Type": "application/json", "X-Turno": "1" }, body: JSON.stringify(datos) };
@@ -195,7 +195,7 @@
   }
 
   // ======================= Entrada =======================
-  let elegido = null, turnoElegido = null, pin = "";
+  let elegido = null, turnoElegido = null, pin = "", diasSugeridos = {};
   let sesionGeneracion = 0, desfaseSesion=0, avisoHorario=0, comprobandoSesion=false;
   const horaSesion=()=>Date.now()+desfaseSesion;
   function marcarBloqueo(){ guardarLS("turno:requiere-pin",true); }
@@ -220,12 +220,10 @@
   function revisarHorario(){
     if(!E || !E.vence_sesion) return false;
     const ahora=horaSesion();
-    if(ahora>=E.vence_sesion){bloquearLocal("Horario terminado. Entra con tu PIN.");return true;}
-    const aviso=$("#aviso-horario"), fase=ahora>=E.fin_turno?2:ahora>=E.fin_turno-15*60e3?1:0;
-    aviso.hidden=!fase;
-    aviso.textContent=fase===2?"Terminó el turno. Solo puedes entregar el corte; la sesión se cerrará en "+Math.max(1,Math.ceil((E.vence_sesion-ahora)/60000))+" min.":fase===1?"Faltan "+Math.max(1,Math.ceil((E.fin_turno-ahora)/60000))+" min. Guarda tus pendientes y entrega el corte.":"";
-    if(fase>avisoHorario){avisoHorario=fase;toast(aviso.textContent,true);}
-    if(fase===2 && seccion!=="corte" && !sucio && !$("#dlg").open && !sec().querySelector("dialog[open]") && !/INPUT|TEXTAREA|SELECT/.test(document.activeElement?.tagName||""))ir("corte");
+    if(ahora>=E.vence_sesion){bloquearLocal("Renueva tu acceso con el PIN. Puedes continuar el mismo turno.");return true;}
+    const aviso=$("#aviso-horario");
+    aviso.hidden=!(E.fin_turno && ahora>=E.fin_turno && !E.corte);
+    aviso.textContent=aviso.hidden?"":"Horario nominal concluido. Puedes seguir capturando y entregar tu corte cuando termines.";
     return false;
   }
   async function comprobarSesion(){
@@ -260,6 +258,7 @@
     try {
       const j = await api("personas");
       turnoElegido = j.sugerido;
+      diasSugeridos=j.dias_sugeridos||{}; $("#dia-operativo").value=diasSugeridos[turnoElegido]||"";
       const ab = j.abierto, aviso = $("#aviso-abierto");
       const previo = j.corte_previo_pendiente;
       aviso.hidden = !(ab || previo);
@@ -279,6 +278,7 @@
   $("#turnos").addEventListener("click", e => {
     const b = e.target.closest(".chip"); if (!b) return;
     turnoElegido = b.dataset.turno;
+    if(diasSugeridos[turnoElegido]) $("#dia-operativo").value=diasSugeridos[turnoElegido];
     document.querySelectorAll("#turnos .chip").forEach(x => x.setAttribute("aria-pressed", x === b));
   });
   $("#teclado").innerHTML = [1,2,3,4,5,6,7,8,9].map(n => `<button type="button" data-k="${n}">${n}</button>`).join("") + `<button type="button" class="sec" data-k="x">Borrar todo</button><button type="button" data-k="0">0</button><button type="button" class="sec" data-k="b" aria-label="Borrar">⌫</button>`;
@@ -291,7 +291,9 @@
     if (pin.length === 4) {
       entrando = true;
       try {
-        const ingreso = { clave:elegido, pin, turno:turnoElegido };
+        const dia=$("#dia-operativo").value;
+        if(!dia) throw new Error("Selecciona la fecha del turno.");
+        const ingreso = { clave:elegido, pin, turno:turnoElegido, dia };
         await api("entrar", ingreso, { cola:false });
         guardarLS("turno:requiere-pin",null);
         pedirInicio = true;
@@ -303,7 +305,7 @@
   }
   $("#teclado").addEventListener("click", e => { const b = e.target.closest("button"); if (b) teclear(b.dataset.k); });
   document.addEventListener("keydown", e => {
-    if ($("#entrada").hidden || e.isComposing || e.keyCode === 229) return;
+    if ($("#entrada").hidden || e.isComposing || e.keyCode === 229 || /INPUT|SELECT|TEXTAREA/.test(e.target?.tagName||"")) return;
     if (/^\d$/.test(e.key)) teclear(e.key); else if (e.key === "Backspace") teclear("b");
   });
 
@@ -356,7 +358,7 @@
       }
       E = nuevo;
       if(Number.isFinite(E.servidor_ahora)) desfaseSesion=E.servidor_ahora-Date.now();
-      if(revisarHorario()) throw new Error("Horario terminado.");
+      if(revisarHorario()) throw new Error("Renueva tu acceso con el PIN.");
       sinRed = false;
       guardarLS("turno:estado", null);
       setTimeout(revisarVersion, 0);
@@ -438,7 +440,7 @@
     // Abierta desde una notificación (/turno?sec=avisos): va directo a esa sección
     const q = new URLSearchParams(location.search).get("sec");
     if (q) history.replaceState(null, "", location.pathname);
-    ir(E.fin_turno && horaSesion()>=E.fin_turno?"corte":["avisos", "tareas", "incidencias", "calendario"].includes(q) ? q : "inicio");
+    ir(["avisos", "tareas", "incidencias", "calendario"].includes(q) ? q : "inicio");
   }
 
   // ---------- Notificaciones push (de la tablet, no de la persona) ----------
@@ -498,7 +500,6 @@
   let sucio = false; // hay algo escrito sin guardar en la sección
   function ir(s) {
     if(!E)return;
-    if(E.fin_turno && horaSesion()>=E.fin_turno)s="corte";
     seccion = s; sucio = false; vistaHoy = null;
     document.querySelectorAll(".modulos button").forEach(b => { if (b.dataset.sec === s) b.setAttribute("aria-current", "page"); else b.removeAttribute("aria-current"); });
     pintar();
@@ -507,7 +508,7 @@
   // Lo primero del turno: capturar el cambio inicial (hasta entonces no se muestran las secciones)
   // Se pregunta en cada inicio de sesión con PIN (si ya se capturó en este turno, se confirma o corrige)
   let pedirInicio = false;
-  const faltaInicio = () => E && !E.corte && (!E.inicio || pedirInicio) && (!E.fin_turno || horaSesion()<E.fin_turno);
+  const faltaInicio = () => E && !E.corte && (!E.inicio || pedirInicio);
   function pintar() {
     $("#app").classList.toggle("sin-inicio", faltaInicio());
     sec().classList.remove("uno", "en-idx");
@@ -1312,14 +1313,7 @@
         if(!E)return;
         if(cola().length){const err=$("#err-corte");if(err)err.textContent="Hay registros pendientes de enviar. Resuélvelos con administración antes de entregar el corte.";return;}
       }
-      // La falta anterior no bloquea la entrega actual.
-      let anticipado = false;
-      if (!c && cierreAntesDeHora(E.turno)) {
-        if (!await confirmar("Cierre anticipado de " + nombreTurno,
-          "Todavía falta tiempo para terminar este turno. Si estás entregando el dinero del turno anterior, regresa y selecciona el turno correcto. ¿Confirmas que ESTE es un cierre anticipado real de " + nombreTurno + "?",
-          "Confirmar cierre anticipado", "Volver a revisar")) return;
-        anticipado = true;
-      }
+      const anticipado = false; // el día y turno ya fueron confirmados explícitamente
       b.disabled = true; $("#err-corte").textContent = "";
       try {
         const datosCorte = { efectivo:f.efectivo.value, notas:f.notas.value, sobre:f.sobre.value,
